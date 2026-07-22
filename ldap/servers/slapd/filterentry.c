@@ -18,12 +18,14 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include "slap.h"
+#include "slapi-private.h"
 
 static int test_filter_list(Slapi_PBlock *pb, Slapi_Entry *e, struct slapi_filter *flist, int ftype, int verify_access, int only_check_access, int *access_check_done);
 static int test_extensible_filter(Slapi_PBlock *callers_pb, Slapi_Entry *e, mr_filter_t *mrf, int verify_access, int only_check_access, int *access_check_done);
 
 static int vattr_test_filter_list_and(Slapi_PBlock *pb, Slapi_Entry *e, struct slapi_filter *flist, int ftype, int verify_access, int only_check_access, int *access_check_done);
 static int vattr_test_filter_list_or(Slapi_PBlock *pb, Slapi_Entry *e, struct slapi_filter *flist, int ftype, int verify_access, int only_check_access, int *access_check_done);
+static int vattr_test_filter_or_lookup(Slapi_PBlock *pb, Slapi_Entry *e, struct slapi_filter *f, int verify_access, int *access_check_done, int32_t *decided);
 
 static int test_filter_access(Slapi_PBlock *pb, Slapi_Entry *e, char *attr_type, struct berval *attr_val);
 static int test_filter_access_ext(Slapi_PBlock *pb, Slapi_Entry *e, char *attr_type, struct berval *attr_val, int extra_access);
@@ -946,10 +948,20 @@ slapi_vattr_filter_test_ext_internal(
                                         LDAP_FILTER_AND, verify_access, only_check_access, access_check_done);
         break;
 
-    case LDAP_FILTER_OR:
-        rc = vattr_test_filter_list_or(pb, e, f->f_or,
-                                       LDAP_FILTER_OR, verify_access, only_check_access, access_check_done);
+    case LDAP_FILTER_OR: {
+        int32_t decided = 0;
+        /* only_check_access mode must visit every component's ACL, so the
+         * lookup shortcut never applies there. */
+        if (f->f_or_lookup != NULL && only_check_access == 0) {
+            rc = vattr_test_filter_or_lookup(pb, e, f, verify_access,
+                                             access_check_done, &decided);
+        }
+        if (!decided) {
+            rc = vattr_test_filter_list_or(pb, e, f->f_or,
+                                           LDAP_FILTER_OR, verify_access, only_check_access, access_check_done);
+        }
         break;
+    }
 
     case LDAP_FILTER_NOT:
         slapi_log_err(SLAPI_LOG_FILTER, "vattr_test_filter_list_NOT", "=>\n");
@@ -1147,4 +1159,193 @@ vattr_test_filter_list_or(
     if (nomatch == 1)
         return undefined;
     return (nomatch);
+}
+
+/* Use the same access and value checks as vattr_test_filter_list_or.
+ * A denied branch cannot win, but another branch may still match. */
+static int
+vattr_test_filter_or_candidate(Slapi_PBlock *pb, Slapi_Entry *e,
+                               struct slapi_filter *branch, int verify_access,
+                               int *access_check_done)
+{
+    if (verify_access) {
+        int rc = slapi_vattr_filter_test_ext_internal(pb, e, branch, verify_access,
+                                                      -1, access_check_done);
+        if (rc != LDAP_SUCCESS) {
+            return rc == LDAP_INSUFFICIENT_ACCESS ? -1 : rc;
+        }
+    }
+    return slapi_vattr_filter_test_ext_internal(pb, e, branch, 0, 0, access_check_done);
+}
+
+/*
+ * The table selects candidates. A match decides the OR, but a positive
+ * result leaves *decided clear so the caller walks the original order.
+ * A later match or any defined-false component can override an error,
+ * and if all components are undefined the last one supplies the error.
+ */
+static int
+vattr_test_filter_or_lookup(
+    Slapi_PBlock *pb,
+    Slapi_Entry *e,
+    struct slapi_filter *f,
+    int verify_access,
+    int *access_check_done,
+    int32_t *decided)
+{
+    const struct slapi_filter_or_lookup *ol = f->f_or_lookup;
+    const bool check_prefix = verify_access && ol->ol_mode == OR_LOOKUP_PREFIX;
+    Slapi_Attr *a;
+    int rc;
+
+    *decided = 0;
+
+    /* In a mixed OR a table hit can skip an earlier extensible match
+     * that clears access_check_done. AND and NOT use that flag to recheck
+     * access, even across a nested OR's value-only pass. Equality-only
+     * hits all leave the same access state. For a mixed OR under AND
+     * we can still probe a leading family solely to rule out any hit. */
+    if (ol->ol_mode != OR_LOOKUP_BOOLEAN && ol->ol_rest_len &&
+        (verify_access || *access_check_done) && !check_prefix) {
+        return 0;
+    }
+
+    /* CoS or Roles could supply this type; only the classic walk
+     * consults the service providers. */
+    if (vattr_type_sp_registered(e, ol->ol_type)) {
+        return 0;
+    }
+
+    /* Many-valued DN entries are cheaper on the classic walk: its sorted
+     * valueset find is O(log m) per component, while every probe pays a
+     * DN normalization. */
+    if (ol->ol_type_is_dn) {
+        size_t m = 0;
+        for (a = e->e_attrs; a != NULL; a = a->a_next) {
+            if (slapi_attr_type_cmp(ol->ol_type, a->a_type, SLAPI_TYPE_CMP_SUBTYPE) == 0) {
+                int n = 0;
+                slapi_attr_get_numvalues(a, &n);
+                m += (size_t)n;
+            }
+        }
+        if (m > ol->ol_tab_len) {
+            return 0;
+        }
+    }
+
+    for (a = e->e_attrs; a != NULL; a = a->a_next) {
+        Slapi_Value **va;
+
+        /* Same subtype predicate as test_ava_filter: a base-type
+         * component matches subtyped values too. */
+        if (slapi_attr_type_cmp(ol->ol_type, a->a_type, SLAPI_TYPE_CMP_SUBTYPE) != 0) {
+            continue;
+        }
+        va = attr_get_present_values(a);
+        for (size_t i = 0; va != NULL && va[i] != NULL; i++) {
+            const struct berval *bv = slapi_value_get_berval(va[i]);
+            struct berval probe = {0, NULL};
+            struct slapi_filter *branch;
+            char stack_val[512];
+            char *copy;
+            char *norm = NULL;
+            int32_t norm_failed = 0;
+
+            if (bv == NULL || bv->bv_val == NULL) {
+                return 0;
+            }
+            /* Normalizers modify their input in place; copy the value.
+             * In-place results never outgrow the input, so the stack
+             * buffer needs the same bv_len + 1 bound as the heap path. */
+            copy = (bv->bv_len < sizeof(stack_val))
+                       ? stack_val
+                       : slapi_ch_malloc(bv->bv_len + 1);
+            memcpy(copy, bv->bv_val, bv->bv_len);
+            copy[bv->bv_len] = '\0';
+            if (ol->ol_type_is_dn) {
+                char *dest = NULL;
+                size_t dlen = 0;
+                int nrc = slapi_dn_normalize_case_ext(copy, bv->bv_len, &dest, &dlen);
+                if (nrc < 0) {
+                    /* Unparseable stored DN: the walk compares its raw
+                     * bytes; the table cannot. */
+                    norm_failed = 1;
+                } else if (nrc == 0) {
+                    probe.bv_val = dest; /* in place, NUL terminated by the fold */
+                    probe.bv_len = strlen(dest); /* dlen predates the case fold */
+                } else {
+                    norm = dest;
+                    probe.bv_val = dest;
+                    probe.bv_len = strlen(dest);
+                }
+            } else {
+                /* Same normalizer and filter type as the table keys. */
+                slapi_attr_value_normalize_ext(NULL, a, NULL, copy, 1, &norm,
+                                               LDAP_FILTER_EQUALITY);
+                probe.bv_val = norm ? norm : copy;
+                probe.bv_len = strlen(probe.bv_val);
+            }
+            if (norm_failed) {
+                if (copy != stack_val) {
+                    slapi_ch_free_string(&copy);
+                }
+                return 0;
+            }
+            branch = filter_or_lookup_probe(ol, &probe);
+            if (norm != NULL && norm != copy) {
+                slapi_ch_free_string(&norm);
+            }
+            if (copy != stack_val) {
+                slapi_ch_free_string(&copy);
+            }
+
+            if (branch == NULL) {
+                continue;
+            }
+            if (check_prefix) {
+                /* Any key hit requires the original order, even if denied. */
+                return 0;
+            }
+            rc = vattr_test_filter_or_candidate(pb, e, branch, verify_access, access_check_done);
+            if (rc >= 0) {
+                *decided = (rc == 0);
+                return 0;
+            }
+        }
+    }
+
+    if (verify_access && ol->ol_mode == OR_LOOKUP_STRICT) {
+        return 0;
+    }
+    if (check_prefix) {
+        /* No key hit. One accessible false makes the whole prefix false
+         * even if every other equality is denied. Check access separately
+         * because vattr_test_filter_or_candidate folds denial into -1. */
+        rc = slapi_vattr_filter_test_ext_internal(pb, e, f->f_or, verify_access,
+                                                  -1, access_check_done);
+        if (rc != LDAP_SUCCESS) {
+            return 0;
+        }
+        rc = slapi_vattr_filter_test_ext_internal(pb, e, f->f_or, 0, 0, access_check_done);
+        if (rc != -1) {
+            return 0;
+        }
+        /* Each skipped equality leaves access_check_done set. Preserve
+         * the first winner's state by walking the suffix in list order.
+         * An undefined suffix cannot override the known false. */
+        rc = vattr_test_filter_list_or(pb, e, ol->ol_rest[0], LDAP_FILTER_OR,
+                                       verify_access, 0, access_check_done);
+        *decided = 1;
+        return rc == 0 ? 0 : -1;
+    }
+    for (size_t i = 0; i < ol->ol_rest_len; i++) {
+        rc = vattr_test_filter_or_candidate(pb, e, ol->ol_rest[i], verify_access,
+                                             access_check_done);
+        if (rc >= 0) {
+            *decided = (rc == 0);
+            return 0;
+        }
+    }
+    *decided = 1;
+    return -1;
 }
