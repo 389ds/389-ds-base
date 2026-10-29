@@ -658,7 +658,12 @@ ldbm_back_search(Slapi_PBlock *pb)
             if (virtual_list_view && candidates) {
                 IDList *idl = NULL;
                 Slapi_Filter *filter = NULL;
-                slapi_pblock_get(pb, SLAPI_SEARCH_FILTER, &filter);
+                /* Use the filter as the client sent it. The rewritten
+                 * filter adds internal terms. */
+                slapi_pblock_get(pb, SLAPI_SEARCH_FILTER_INTENDED, &filter);
+                if (filter == NULL) {
+                    slapi_pblock_get(pb, SLAPI_SEARCH_FILTER, &filter);
+                }
                 rc = LDAP_OPERATIONS_ERROR;
                 if (filter) {
                     rc = vlv_filter_candidates(be, pb, candidates, basesdn,
