@@ -88,6 +88,35 @@ def vlv_content_count(conn, base, filterstr, scope=ldap.SCOPE_ONELEVEL):
     raise AssertionError('No VLV response control returned')
 
 
+def sorted_uids(conn, base, sort_key):
+    """Run an SSS-sorted search and return the uid values in result order."""
+    sss_control = SSSRequestControl(criticality=True, ordering_rules=[sort_key])
+    msg_id = conn.search_ext(base, ldap.SCOPE_ONELEVEL, '(uid=*)',
+                             attrlist=['uid'], serverctrls=[sss_control])
+    rtype, rdata, rmsgid, rctrls = conn.result3(msg_id)
+    return [attrs['uid'][0].decode() for _dn, attrs in rdata]
+
+
+def vlv_target_position(conn, base, sort_key, assertion):
+    """Run a VLV byValue search on the sort key and return targetPosition."""
+    vlv_control = VLVRequestControl(criticality=True,
+                                    before_count=0,
+                                    after_count=0,
+                                    offset=None,
+                                    content_count=0,
+                                    greater_than_or_equal=assertion,
+                                    context_id=None)
+    sss_control = SSSRequestControl(criticality=True, ordering_rules=[sort_key])
+    msg_id = conn.search_ext(base, ldap.SCOPE_ONELEVEL, '(uid=*)',
+                             attrlist=['uid'],
+                             serverctrls=[vlv_control, sss_control])
+    rtype, rdata, rmsgid, rctrls = conn.result3(msg_id)
+    for ctrl in rctrls:
+        if ctrl.controlType == VLVResponseControl.controlType:
+            return ctrl.target_position
+    raise AssertionError('No VLV response control returned')
+
+
 @pytest.fixture(scope="module")
 def vlv_acl_entries(topo, request):
     """Create a test OU with a password-protected victim, an attacker
@@ -99,15 +128,17 @@ def vlv_acl_entries(topo, request):
     ou = ous.create(properties={'ou': TEST_OU})
     users = UserAccounts(inst, ou.dn, rdn=None)
     entries = {'ou': ou, 'users': users}
-    uid_number = 10100
+    # Deliberately not the creation order: the sort-order test must be able
+    # to tell an order derived from uidNumber apart from the natural one.
+    uid_numbers = {VICTIM_UID: 10401, ATTACKER_UID: 10202,
+                   "vlv_user_a": 10303, "vlv_user_b": 10104}
     for uid in (VICTIM_UID, ATTACKER_UID, "vlv_user_a", "vlv_user_b"):
-        uid_number += 1
         entries[uid] = users.create(properties={
             'uid': uid,
             'cn': uid,
             'sn': 'user',
-            'uidNumber': str(uid_number),
-            'gidNumber': str(uid_number),
+            'uidNumber': str(uid_numbers[uid]),
+            'gidNumber': str(uid_numbers[uid]),
             'homeDirectory': f'/home/{uid}',
             'userPassword': TEST_PW,
         })
@@ -277,3 +308,36 @@ def test_vlv_count_with_search_only_grant(topo, vlv_acl_entries, ou_aci):
         assert users.filter(flt) == []
     victim = users.get(VICTIM_UID)
     assert not victim.get_attr_vals('userPassword')
+
+
+def test_vlv_sort_key_does_not_leak_hidden_values(topo, vlv_acl_entries):
+    """Sort order and VLV position must not disclose hidden attribute values
+
+    :id: cefa711e-1bfa-4f6a-8a5c-2bab4ab1a72d
+    :setup: Standalone instance, four users under a test OU
+    :steps:
+        1. As anonymous, run a sorted (SSS control) search ordering by the
+           hidden uidNumber attribute
+        2. As Directory Manager, change the hidden uidNumber values and
+           repeat the sorted search
+        3. As anonymous, run VLV byValue searches on the hidden uidNumber
+           sort key with assertions below, at and above the stored values
+    :expectedresults:
+        1. The entries are returned in an order independent of uidNumber
+        2. The order equals step 1 - the hidden values have no influence
+           on the result order
+        3. targetPosition is identical for all three assertions
+    """
+    conn = Anonymous(topo.standalone).bind()
+    base = vlv_acl_entries['ou'].dn
+    # uidNumber is not granted to the anonymous client, so it must not
+    # shape the sort order or the VLV position.
+    first = sorted_uids(conn, base, 'uidNumber')
+    for uid, value in ((VICTIM_UID, '10001'), (ATTACKER_UID, '10002'),
+                       ('vlv_user_a', '10003'), ('vlv_user_b', '10004')):
+        vlv_acl_entries['users'].get(uid).set('uidNumber', value)
+    second = sorted_uids(conn, base, 'uidNumber')
+    assert first == second
+    positions = {vlv_target_position(conn, base, 'uidNumber', assertion)
+                 for assertion in (b'!', b'10003', b'~')}
+    assert len(positions) == 1
