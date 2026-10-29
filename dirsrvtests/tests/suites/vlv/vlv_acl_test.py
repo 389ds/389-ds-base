@@ -63,6 +63,9 @@ HIGH_ASSERTION = "~"
 VLV_FEATURE_DN = 'oid=2.16.840.1.113730.3.4.9,cn=features,cn=config'
 VLV_ANYONE_ACI = ('(targetattr != "aci")(version 3.0; acl "VLV Request Control"; '
                   'allow (read, search, compare, proxy) userdn = "ldap:///anyone";)')
+SSS_FEATURE_DN = 'oid=1.2.840.113556.1.4.473,cn=features,cn=config'
+SSS_AUTHENTICATED_ACI = ('(targetattr != "aci")(version 3.0; acl "Sort Request Control"; '
+                         'allow( read, search, compare ) userdn = "ldap:///all";)')
 PUBLIC_READ_ACI = ('(targetattr="uid || cn || sn || objectClass")'
                    '(version 3.0; acl "vlv_acl_test public read"; '
                    'allow (read, search, compare) userdn="ldap:///anyone";)')
@@ -174,6 +177,19 @@ def ou_aci(vlv_acl_entries):
 
     for aci in added:
         ou.ensure_removed('aci', aci)
+
+
+@pytest.fixture
+def sss_feature(topo):
+    """The Sort Request Control feature entry, with its ACIs restored
+    after the test."""
+    feature = DSLdapObject(topo.standalone, dn=SSS_FEATURE_DN)
+    saved_acis = feature.get_attr_vals('aci')
+    yield feature
+    if saved_acis:
+        feature.set('aci', saved_acis)
+    else:
+        feature.ensure_removed('aci', SSS_AUTHENTICATED_ACI)
 
 
 def test_vlv_count_does_not_leak_hidden_attribute_values(topo, vlv_acl_entries):
@@ -360,3 +376,31 @@ def test_vlv_byvalue_with_matching_rule_sort_key(topo, vlv_acl_entries):
     base = vlv_acl_entries['ou'].dn
     vlv_target_position(conn, base, 'uidNumber:2.5.13.18', b'10003')
     assert conn.search_s(base, ldap.SCOPE_ONELEVEL, '(uid=*)') != []
+
+
+def test_sss_feature_aci(topo, vlv_acl_entries, sss_feature):
+    """The Sort Request Control feature ACI gates server side sorting
+
+    :id: e7cea847-b256-4b13-8f0c-7a59c01c2fbe
+    :setup: Standalone instance, four users under a test OU
+    :steps:
+        1. As anonymous, run a sorted search - the stock feature ACI
+           grants the control to anyone
+        2. As Directory Manager, restrict the Sort Request Control feature
+           ACI to authenticated users
+        3. As anonymous, repeat the sorted search
+        4. As the attacker, repeat the sorted search
+    :expectedresults:
+        1. The search succeeds
+        2. The ACI is replaced
+        3. The search fails with insufficient access
+        4. The search succeeds
+    """
+    conn = Anonymous(topo.standalone).bind()
+    base = vlv_acl_entries['ou'].dn
+    assert sorted_uids(conn, base, 'uidNumber')
+    sss_feature.set('aci', SSS_AUTHENTICATED_ACI)
+    with pytest.raises(ldap.INSUFFICIENT_ACCESS):
+        sorted_uids(conn, base, 'uidNumber')
+    attacker = vlv_acl_entries[ATTACKER_UID].bind(TEST_PW)
+    assert sorted_uids(attacker, base, 'uidNumber')

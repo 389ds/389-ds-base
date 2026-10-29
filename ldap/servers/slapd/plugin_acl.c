@@ -211,6 +211,28 @@ slapi_access_allowed(Slapi_PBlock *pb, Slapi_Entry *e, char *attr, struct berval
     return (plugin_call_acl_plugin(pb, e, attrs, val, access, ACLPLUGIN_ACCESS_DEFAULT, NULL));
 }
 
+/*
+ * Check if the client may use a feature entry under cn=features,cn=config.
+ * A missing entry or a missing ACI denies the client, except for root.
+ */
+int
+slapi_check_feature_access(Slapi_PBlock *pb, const char *oid, int access)
+{
+    Slapi_Entry *feature;
+    char dn[128];
+    int rc;
+
+    /* This DN does not need normalization. */
+    PR_snprintf(dn, sizeof(dn), "dn: oid=%s,cn=features,cn=config", oid);
+    feature = slapi_str2entry(dn, 0);
+    if (feature == NULL) {
+        return LDAP_OPERATIONS_ERROR;
+    }
+    rc = slapi_access_allowed(pb, feature, "1.1", NULL, access);
+    slapi_entry_free(feature);
+    return rc;
+}
+
 int
 slapi_acl_check_mods(Slapi_PBlock *pb, Slapi_Entry *e, LDAPMod **mods, char **errbuf)
 {
