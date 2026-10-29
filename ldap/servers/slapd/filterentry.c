@@ -26,7 +26,20 @@ static int vattr_test_filter_list_and(Slapi_PBlock *pb, Slapi_Entry *e, struct s
 static int vattr_test_filter_list_or(Slapi_PBlock *pb, Slapi_Entry *e, struct slapi_filter *flist, int ftype, int verify_access, int only_check_access, int *access_check_done);
 
 static int test_filter_access(Slapi_PBlock *pb, Slapi_Entry *e, char *attr_type, struct berval *attr_val);
+static int test_filter_access_ext(Slapi_PBlock *pb, Slapi_Entry *e, char *attr_type, struct berval *attr_val, int extra_access);
 static int slapi_vattr_filter_test_ext_internal(Slapi_PBlock *pb, Slapi_Entry *e, struct slapi_filter *f, int verify_access, int only_check_access, int *access_check_done);
+
+/*
+ * Check access to an AVA filter. Ordering assertions reveal the value
+ * order, so they also need READ.
+ */
+static int
+test_ava_filter_access(Slapi_PBlock *pb, Slapi_Entry *e, struct ava *ava, int ftype)
+{
+    int extra_access = (ftype == LDAP_FILTER_GE || ftype == LDAP_FILTER_LE) ? SLAPI_ACL_READ : 0;
+
+    return test_filter_access_ext(pb, e, ava->ava_type, &ava->ava_value, extra_access);
+}
 
 static char *opt_str = 0;
 static int opt = 0;
@@ -309,19 +322,13 @@ test_ava_filter(
         }
 
         if (rc == 0 && verify_access && pb != NULL) {
-            char *attrs[2] = {NULL, NULL};
-            attrs[0] = ava->ava_type;
-            rc = plugin_call_acl_plugin(pb, e, attrs, &ava->ava_value,
-                                        SLAPI_ACL_SEARCH, ACLPLUGIN_ACCESS_DEFAULT, NULL);
+            rc = test_ava_filter_access(pb, e, ava, ftype);
             *access_check_done = -1;
         }
 
     } else {
         if (verify_access && pb != NULL) {
-            char *attrs[2] = {NULL, NULL};
-            attrs[0] = ava->ava_type;
-            rc = plugin_call_acl_plugin(pb, e, attrs, &ava->ava_value,
-                                        SLAPI_ACL_SEARCH, ACLPLUGIN_ACCESS_DEFAULT, NULL);
+            rc = test_ava_filter_access(pb, e, ava, ftype);
             *access_check_done = -1;
             if (only_check_access || rc != LDAP_SUCCESS) {
                 slapi_log_err(SLAPI_LOG_FILTER, "test_ava_filter", "<= %d\n", rc);
@@ -526,24 +533,22 @@ test_extensible_filter(
         }
 
         if (rc == 0 && mrf->mrf_type != NULL && verify_access) {
-            char *attrs[2] = {NULL, NULL};
             /* Could be A, B, C, or D */
-            /* Check we have access to this attribute on this entry */
-            attrs[0] = mrf->mrf_type;
-            rc = plugin_call_acl_plugin(callers_pb, e, attrs, &(mrf->mrf_value),
-                                        SLAPI_ACL_SEARCH, ACLPLUGIN_ACCESS_DEFAULT, NULL);
+            /* An explicit rule can reveal the value order or value
+             * parts, so it needs READ. */
+            rc = test_filter_access_ext(callers_pb, e, mrf->mrf_type, &(mrf->mrf_value),
+                                        (mrf->mrf_oid != NULL) ? SLAPI_ACL_READ : 0);
             *access_check_done = -1;
         }
     } else {
         rc = LDAP_SUCCESS;
 
         if (mrf->mrf_type != NULL && verify_access) {
-            char *attrs[2] = {NULL, NULL};
             /* Could be A, B, C, or D */
-            /* Check we have access to this attribute on this entry */
-            attrs[0] = mrf->mrf_type;
-            rc = plugin_call_acl_plugin(callers_pb, e, attrs, &(mrf->mrf_value),
-                                        SLAPI_ACL_SEARCH, ACLPLUGIN_ACCESS_DEFAULT, NULL);
+            /* An explicit rule can reveal the value order or value
+             * parts, so it needs READ. */
+            rc = test_filter_access_ext(callers_pb, e, mrf->mrf_type, &(mrf->mrf_value),
+                                        (mrf->mrf_oid != NULL) ? SLAPI_ACL_READ : 0);
             *access_check_done = -1;
 
             if (only_check_access) {
@@ -710,18 +715,14 @@ test_substring_filter(
         }
 
         if (rc == 0 && verify_access && pb != NULL) {
-            char *attrs[2] = {NULL, NULL};
-            attrs[0] = f->f_sub_type;
-            rc = plugin_call_acl_plugin(pb, e, attrs, NULL,
-                                        SLAPI_ACL_SEARCH, ACLPLUGIN_ACCESS_DEFAULT, NULL);
+            /* A substring reveals parts of the value, so it needs READ. */
+            rc = test_filter_access_ext(pb, e, f->f_sub_type, NULL, SLAPI_ACL_READ);
             *access_check_done = -1;
         }
     } else {
         if (verify_access && pb != NULL) {
-            char *attrs[2] = {NULL, NULL};
-            attrs[0] = f->f_sub_type;
-            rc = plugin_call_acl_plugin(pb, e, attrs, NULL,
-                                        SLAPI_ACL_SEARCH, ACLPLUGIN_ACCESS_DEFAULT, NULL);
+            /* A substring reveals parts of the value, so it needs READ. */
+            rc = test_filter_access_ext(pb, e, f->f_sub_type, NULL, SLAPI_ACL_READ);
             *access_check_done = -1;
             if (only_check_access || rc != LDAP_SUCCESS) {
                 return (rc);
@@ -875,8 +876,9 @@ slapi_vattr_filter_test_ext_internal(
         break;
 
     case LDAP_FILTER_SUBSTRINGS:
+        /* A substring reveals parts of the value, so it needs READ. */
         if (verify_access) {
-            rc = test_filter_access(pb, e, f->f_sub_type, NULL);
+            rc = test_filter_access_ext(pb, e, f->f_sub_type, NULL, SLAPI_ACL_READ);
             *access_check_done = 1;
         }
         if (only_check_access || rc != LDAP_SUCCESS) {
@@ -886,9 +888,10 @@ slapi_vattr_filter_test_ext_internal(
         break;
 
     case LDAP_FILTER_GE:
+        /* Ordering reveals the value order, so it needs READ. */
         if (verify_access) {
-            rc = test_filter_access(pb, e, f->f_ava.ava_type,
-                                    &f->f_ava.ava_value);
+            rc = test_filter_access_ext(pb, e, f->f_ava.ava_type,
+                                        &f->f_ava.ava_value, SLAPI_ACL_READ);
             *access_check_done = 1;
         }
         if (only_check_access || rc != LDAP_SUCCESS) {
@@ -898,9 +901,10 @@ slapi_vattr_filter_test_ext_internal(
         break;
 
     case LDAP_FILTER_LE:
+        /* Ordering reveals the value order, so it needs READ. */
         if (verify_access) {
-            rc = test_filter_access(pb, e, f->f_ava.ava_type,
-                                    &f->f_ava.ava_value);
+            rc = test_filter_access_ext(pb, e, f->f_ava.ava_type,
+                                        &f->f_ava.ava_value, SLAPI_ACL_READ);
             *access_check_done = 1;
         }
         if (only_check_access || rc != LDAP_SUCCESS) {
@@ -1001,10 +1005,23 @@ test_filter_access(Slapi_PBlock *pb,
                    char *attr_type,
                    struct berval *attr_val)
 {
-    /*
-     * attr_type--attr_type to test for.
-     * attr_val--attr value to test for
-    */
+    return test_filter_access_ext(pb, e, attr_type, attr_val, 0);
+}
+
+/*
+ * Check access to a filter assertion.
+ *
+ * Presence and equality need SEARCH. Substring, ordering and explicit
+ * matching rule assertions reveal the value parts or the value order, so
+ * they also need READ.
+ */
+static int
+test_filter_access_ext(Slapi_PBlock *pb,
+                       Slapi_Entry *e,
+                       char *attr_type,
+                       struct berval *attr_val,
+                       int extra_access)
+{
     int rc;
     char *attrs[2] = {NULL, NULL};
     attrs[0] = attr_type;
@@ -1012,7 +1029,12 @@ test_filter_access(Slapi_PBlock *pb,
     rc = plugin_call_acl_plugin(pb, e, attrs, attr_val,
                                 SLAPI_ACL_SEARCH, ACLPLUGIN_ACCESS_DEFAULT, NULL);
 
-    slapi_log_err(SLAPI_LOG_FILTER, "slapi_vattr_filter_test_ext_internal",
+    if (rc == LDAP_SUCCESS && extra_access) {
+        rc = plugin_call_acl_plugin(pb, e, attrs, attr_val,
+                                    extra_access, ACLPLUGIN_ACCESS_DEFAULT, NULL);
+    }
+
+    slapi_log_err(SLAPI_LOG_FILTER, "test_filter_access_ext",
                   "acl result for %s %s = %d\n", slapi_entry_get_dn_const(e), attr_type, rc);
 
     return (rc);
