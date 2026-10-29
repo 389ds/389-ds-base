@@ -1482,12 +1482,18 @@ vlv_trim_candidates_txn(Slapi_PBlock *pb, backend *be, const IDList *candidates,
         determine_result_range(vlv_request_control, si, candidates->b_nids, &start, &stop);
         /* Build a new list containing the (start..stop) range */
         /* JCM: Should really be a function in idlist.c to copy a range */
-        resultIdl = idl_alloc(stop - start + 1);
-        {
-            PRUint32 cursor = 0;
-            for (cursor = start; cursor <= stop; cursor++) {
-                slapi_log_err(SLAPI_LOG_TRACE, "vlv_trim_candidates", "Include ID %lu\n", (u_long)candidates->b_ids[cursor]);
-                idl_append(resultIdl, candidates->b_ids[cursor]);
+        if (start > stop) {
+            /* Defensive: an inverted range would wrap the unsigned
+             * idl_alloc() size to a huge value and abort the server. */
+            resultIdl = idl_alloc(1);
+        } else {
+            resultIdl = idl_alloc(stop - start + 1);
+            {
+                PRUint32 cursor = 0;
+                for (cursor = start; cursor <= stop; cursor++) {
+                    slapi_log_err(SLAPI_LOG_TRACE, "vlv_trim_candidates", "Include ID %lu\n", (u_long)candidates->b_ids[cursor]);
+                    idl_append(resultIdl, candidates->b_ids[cursor]);
+                }
             }
         }
     }
@@ -1880,6 +1886,16 @@ vlv_parse_request_control(backend *be, struct berval *vlv_spec_ber, struct vlv_r
     ber = ber_init(vlv_spec_ber);
     if (ber_scanf(ber, "{ii", &vlvp->beforeCount, &vlvp->afterCount) == LBER_ERROR) {
         return_value = LDAP_OPERATIONS_ERROR;
+    } else if (vlvp->beforeCount < 0 || vlvp->afterCount < 0) {
+        /* Both counts are INTEGER (0 .. maxInt). A negative count slips
+         * past the positive-only checks in determine_result_range() and
+         * moves the range start past its end; the unsigned size math in
+         * vlv_trim_candidates_txn() then wraps and aborts the server. */
+        if (ISLEGACY(be)) {
+            return_value = LDAP_OPERATIONS_ERROR;
+        } else {
+            return_value = LDAP_VIRTUAL_LIST_VIEW_ERROR;
+        }
     } else {
         slapi_log_err(SLAPI_LOG_TRACE, "vlv_parse_request_control", "Before=%d After=%d\n",
                       vlvp->beforeCount, vlvp->afterCount);
@@ -1891,6 +1907,15 @@ vlv_parse_request_control(backend *be, struct berval *vlv_spec_ber, struct vlv_r
                 /* byIndex */
                 vlvp->tag = 0;
                 if (ber_scanf(ber, "{ii}}", &vlvp->index, &vlvp->contentCount) == LBER_ERROR) {
+                    if (ISLEGACY(be)) {
+                        return_value = LDAP_OPERATIONS_ERROR;
+                    } else {
+                        return_value = LDAP_VIRTUAL_LIST_VIEW_ERROR;
+                    }
+                } else if (vlvp->index < 0 || vlvp->contentCount < 0) {
+                    /* Both are INTEGER (0 .. maxInt); a negative index
+                     * would reach the unsigned math in
+                     * vlv_trim_candidates_byindex(). */
                     if (ISLEGACY(be)) {
                         return_value = LDAP_OPERATIONS_ERROR;
                     } else {
