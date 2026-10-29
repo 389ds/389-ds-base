@@ -1582,6 +1582,13 @@ vlv_trim_candidates_byvalue(Slapi_PBlock *pb, backend *be, const IDList *candida
         typedown_value = vlv_create_matching_rule_value(sort_control->mr_pb, (struct berval *)&vlv_request_control->value);
         compare_fn = slapi_berval_cmp;
     }
+    if (typedown_value == NULL) {
+        /* The assertion has no ordering keys, so its position cannot be
+         * determined. Report it as not found. */
+        slapi_log_err(SLAPI_LOG_TRACE, "vlv_trim_candidates_byvalue",
+                      "No ordering keys for the assertion, treating it as not found\n");
+        return candidates->b_nids; /* not found */
+    }
 retry:
     /*
      * Perform a binary search over the candidate list
@@ -1639,7 +1646,10 @@ retry:
                     valuearray_get_bervalarray(csn_value, &entry_value);
                     needFree = PR_TRUE; /* entry_value is a copy */
                 }
-                if (!sort_control->order) {
+                if (entry_value == NULL) {
+                    /* The entry's value is absent or not readable. */
+                    match = sort_control->order ? 1 : 0;
+                } else if (!sort_control->order) {
                     match = sort_attr_compare(entry_value, (struct berval **)typedown_value, compare_fn);
                 } else {
                     match = sort_attr_compare((struct berval **)typedown_value, entry_value, compare_fn);

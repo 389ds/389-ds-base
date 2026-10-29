@@ -347,3 +347,22 @@ def test_vlv_sort_key_does_not_leak_hidden_values(topo, vlv_acl_entries):
     positions = {vlv_target_position(conn, base, 'uidNumber', assertion)
                  for assertion in (b'!', b'10003', b'~')}
     assert len(positions) == 1
+
+
+def test_vlv_byvalue_with_matching_rule_sort_key(topo, vlv_acl_entries):
+    """VLV byValue with a matching-rule sort key must not crash the server
+
+    :id: 008b101b-beef-4e4b-9e0c-4986acdf3908
+    :setup: Standalone instance, four users under a test OU
+    :steps:
+        1. As anonymous, run a VLV byValue search whose sort key carries an
+           explicit ordering rule (uidNumber:2.5.13.18)
+        2. Run an ordinary search on the same connection
+    :expectedresults:
+        1. The search completes - the server must not terminate
+        2. The server still answers
+    """
+    conn = anonymous_connection(topo.standalone)
+    base = vlv_acl_entries['ou'].dn
+    vlv_target_position(conn, base, 'uidNumber:2.5.13.18', b'10003')
+    assert conn.search_s(base, ldap.SCOPE_ONELEVEL, '(uid=*)') != []
