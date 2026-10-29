@@ -463,6 +463,19 @@ sort_attr_compare(struct berval **value_a, struct berval **value_b, value_compar
  * 0  when a == b
  * >0 when a > b
  */
+/* A hidden value must not shape the order. Treat it as absent. */
+static int
+sort_key_readable(Slapi_PBlock *pb, Slapi_Entry *e, const char *type)
+{
+    char *attrs[2] = {(char *)type, NULL};
+
+    if (pb == NULL) {
+        return 1;
+    }
+    return plugin_call_acl_plugin(pb, e, attrs, NULL, SLAPI_ACL_READ,
+                                  ACLPLUGIN_ACCESS_DEFAULT, NULL) == LDAP_SUCCESS;
+}
+
 static int
 compare_entries_sv(ID *id_a, ID *id_b, sort_spec *s, baggage_carrier *bc, int *error)
 {
@@ -507,9 +520,13 @@ compare_entries_sv(ID *id_a, ID *id_b, sort_spec *s, baggage_carrier *bc, int *e
         struct berval **value_a = NULL;
         struct berval **value_b = NULL;
 
-        /* Get the two attribute values from the entries */
-        slapi_entry_attr_find(a->ep_entry, type, &attr_a);
-        slapi_entry_attr_find(b->ep_entry, type, &attr_b);
+        /* Hidden values count as absent. */
+        if (sort_key_readable(bc->pb, a->ep_entry, type)) {
+            slapi_entry_attr_find(a->ep_entry, type, &attr_a);
+        }
+        if (sort_key_readable(bc->pb, b->ep_entry, type)) {
+            slapi_entry_attr_find(b->ep_entry, type, &attr_b);
+        }
         /* What do we do if one or more of the entries lacks this attribute ? */
         /* if one lacks the attribute */
         if (NULL == attr_a) {
@@ -553,6 +570,9 @@ compare_entries_sv(ID *id_a, ID *id_b, sort_spec *s, baggage_carrier *bc, int *e
             matchrule_values_to_keys(this_one->mr_pb, va_b, &value_b);
 
             if ((va_a && !value_a) || (va_b && !value_b)) {
+                /* value_a is our copy of the plugin's keys; the plugin owns
+                 * value_b. Free the copy before leaving. */
+                ber_bvecfree(value_a);
                 result = 0;
                 goto bail;
             }
