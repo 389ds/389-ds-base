@@ -858,7 +858,7 @@ ldbm_back_search(Slapi_PBlock *pb)
                     back_txn txn = {NULL};
                     slapi_pblock_get(pb, SLAPI_TXN, &txn.back_txn_txn);
                     vlv_response_control.result =
-                        vlv_trim_candidates_txn(be, candidates, sort_control,
+                        vlv_trim_candidates_txn(pb, be, candidates, sort_control,
                                                 &vlv_request_control, &idl, &vlv_response_control, &txn);
                     if (vlv_response_control.result == 0) {
                         idl_free(&candidates);
