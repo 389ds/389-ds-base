@@ -37,7 +37,7 @@
 #endif
 
 static PRUint32 vlv_trim_candidates_byindex(PRUint32 length, const struct vlv_request *vlv_request_control);
-static PRUint32 vlv_trim_candidates_byvalue(backend *be, const IDList *candidates, const sort_spec *sort_control, const struct vlv_request *vlv_request_control, back_txn *txn);
+static PRUint32 vlv_trim_candidates_byvalue(Slapi_PBlock *pb, backend *be, const IDList *candidates, const sort_spec *sort_control, const struct vlv_request *vlv_request_control, back_txn *txn);
 static int vlv_build_candidate_list(backend *be, struct vlvIndex *p, const struct vlv_request *vlv_request_control, IDList **candidates, struct vlv_response *vlv_response_control, int is_srchlist_locked, back_txn *txn);
 
 /* New mutex for vlv locking
@@ -1437,7 +1437,7 @@ vlv_filter_candidates(backend *be, Slapi_PBlock *pb, const IDList *candidates, c
  *       other (80)
  */
 int
-vlv_trim_candidates_txn(backend *be, const IDList *candidates, const sort_spec *sort_control, const struct vlv_request *vlv_request_control, IDList **trimmedCandidates, struct vlv_response *vlv_response_control, back_txn *txn)
+vlv_trim_candidates_txn(Slapi_PBlock *pb, backend *be, const IDList *candidates, const sort_spec *sort_control, const struct vlv_request *vlv_request_control, IDList **trimmedCandidates, struct vlv_response *vlv_response_control, back_txn *txn)
 {
     IDList *resultIdl = NULL;
     int return_value = LDAP_SUCCESS;
@@ -1454,7 +1454,7 @@ vlv_trim_candidates_txn(backend *be, const IDList *candidates, const sort_spec *
         si = vlv_trim_candidates_byindex(candidates->b_nids, vlv_request_control);
         break;
     case 1: /* byValue */
-        si = vlv_trim_candidates_byvalue(be, candidates, sort_control, vlv_request_control, txn);
+        si = vlv_trim_candidates_byvalue(pb, be, candidates, sort_control, vlv_request_control, txn);
         /* Don't bother sending results if the attribute value wasn't found */
         if (si == candidates->b_nids) {
             do_trim = 0;
@@ -1498,9 +1498,9 @@ vlv_trim_candidates_txn(backend *be, const IDList *candidates, const sort_spec *
 }
 
 int
-vlv_trim_candidates(backend *be, const IDList *candidates, const sort_spec *sort_control, const struct vlv_request *vlv_request_control, IDList **trimmedCandidates, struct vlv_response *vlv_response_control)
+vlv_trim_candidates(Slapi_PBlock *pb, backend *be, const IDList *candidates, const sort_spec *sort_control, const struct vlv_request *vlv_request_control, IDList **trimmedCandidates, struct vlv_response *vlv_response_control)
 {
-    return vlv_trim_candidates_txn(be, candidates, sort_control, vlv_request_control, trimmedCandidates, vlv_response_control, NULL);
+    return vlv_trim_candidates_txn(pb, be, candidates, sort_control, vlv_request_control, trimmedCandidates, vlv_response_control, NULL);
 }
 
 /*
@@ -1552,11 +1552,24 @@ vlv_trim_candidates_byindex(PRUint32 length, const struct vlv_request *vlv_reque
     return si;
 }
 
+/* A hidden value must not shape the position. Treat it as absent. */
+static int
+vlv_sort_value_readable(Slapi_PBlock *pb, Slapi_Entry *e, const char *type)
+{
+    char *attrs[2] = {(char *)type, NULL};
+
+    if (pb == NULL) {
+        return 1;
+    }
+    return plugin_call_acl_plugin(pb, e, attrs, NULL, SLAPI_ACL_READ,
+                                  ACLPLUGIN_ACCESS_DEFAULT, NULL) == LDAP_SUCCESS;
+}
+
 /*
  * Iterate over the Candidate ID List looking for an entry >= the provided attribute value.
  */
 static PRUint32
-vlv_trim_candidates_byvalue(backend *be, const IDList *candidates, const sort_spec *sort_control, const struct vlv_request *vlv_request_control, back_txn *txn)
+vlv_trim_candidates_byvalue(Slapi_PBlock *pb, backend *be, const IDList *candidates, const sort_spec *sort_control, const struct vlv_request *vlv_request_control, back_txn *txn)
 {
     PRUint32 si = 0; /* The Selected Index */
     PRUint32 low = 0;
@@ -1634,7 +1647,9 @@ retry:
             /* Check if vlv_request_control->value is greater than or equal to the primary key. */
             int match;
             Slapi_Attr *attr;
-            if ((NULL != compare_fn) && (slapi_entry_attr_find(e->ep_entry, sort_control->type, &attr) == 0)) {
+            if ((NULL != compare_fn) &&
+                vlv_sort_value_readable(pb, e->ep_entry, sort_control->type) &&
+                (slapi_entry_attr_find(e->ep_entry, sort_control->type, &attr) == 0)) {
                 /*
                  * If there's a matching rule associated with the primary
                  * attribute then use the indexer to mangle the attr values.
