@@ -972,9 +972,21 @@ ldbm_back_search(Slapi_PBlock *pb)
     sr->sr_candidates = candidates;
     sr->sr_virtuallistview = virtual_list_view;
 
-    /* Set the estimated search result count for simple paged results */
-    if (sr->sr_candidates && !ALLIDS(sr->sr_candidates)) {
-        estimate = IDL_NIDS(sr->sr_candidates);
+    /* Set the estimated search result count for simple paged results.
+     * The count is the size of the index candidate list, before the
+     * filter test and access control, so it can disclose entries the
+     * client is not allowed to read. Report it only for operations that
+     * are not subject to access control. */
+    {
+        int isroot = 0;
+        Operation *op = NULL;
+        slapi_pblock_get(pb, SLAPI_REQUESTOR_ISROOT, &isroot);
+        slapi_pblock_get(pb, SLAPI_OPERATION, &op);
+        if (isroot || (op != NULL && operation_is_flag_set(op, OP_FLAG_INTERNAL))) {
+            if (sr->sr_candidates && !ALLIDS(sr->sr_candidates)) {
+                estimate = IDL_NIDS(sr->sr_candidates);
+            }
+        }
     }
     slapi_pblock_set(pb, SLAPI_SEARCH_RESULT_SET_SIZE_ESTIMATE, &estimate);
 
