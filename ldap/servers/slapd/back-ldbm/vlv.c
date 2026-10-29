@@ -29,6 +29,13 @@
 #include "vlv_srch.h"
 #include "vlv_key.h"
 
+/* Match ldbm_search.c: DISABLE_ACL_CHECK builds skip ACL checks. */
+#if defined(DISABLE_ACL_CHECK)
+#define VLV_VERIFY_ACCESS 0
+#else
+#define VLV_VERIFY_ACCESS 1
+#endif
+
 static PRUint32 vlv_trim_candidates_byindex(PRUint32 length, const struct vlv_request *vlv_request_control);
 static PRUint32 vlv_trim_candidates_byvalue(backend *be, const IDList *candidates, const sort_spec *sort_control, const struct vlv_request *vlv_request_control, back_txn *txn);
 static int vlv_build_candidate_list(backend *be, struct vlvIndex *p, const struct vlv_request *vlv_request_control, IDList **candidates, struct vlv_response *vlv_response_control, int is_srchlist_locked, back_txn *txn);
@@ -1367,7 +1374,13 @@ vlv_filter_candidates(backend *be, Slapi_PBlock *pb, const IDList *candidates, c
                 } else {
                     lookedat++;
                     if (slapi_sdn_scope_test(backentry_get_sdn(e), base, scope)) {
-                        if (slapi_filter_test(pb, e->ep_entry, filter, 0 /* No ACL Check */) == 0) {
+                        /* Count only entries this client could receive
+                         * from an ordinary search. Otherwise `contentCount`
+                         * shows whether hidden values match the filter. */
+                        if (slapi_vattr_filter_test(pb, e->ep_entry, filter, VLV_VERIFY_ACCESS) == 0 &&
+                            (VLV_VERIFY_ACCESS == 0 ||
+                             plugin_call_acl_plugin(pb, e->ep_entry, NULL, NULL, SLAPI_ACL_READ,
+                                                    ACLPLUGIN_ACCESS_READ_ON_ENTRY, NULL) == LDAP_SUCCESS)) {
                             /* The entry passed the filter test, add the id to the list */
                             slapi_log_err(SLAPI_LOG_TRACE, "vlv_filter_candidates",
                                           "Candidate %lu Passed Filter\n", (u_long)id);
