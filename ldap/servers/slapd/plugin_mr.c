@@ -287,7 +287,8 @@ int /* an LDAP error code, hopefully LDAP_SUCCESS */
                     if (!rc) {
                         plugin_mr_bind(oid, pi); /* for future reference */
                     }
-                    slapi_pblock_set(opb, SLAPI_PLUGIN, NULL);
+                    /* Keep SLAPI_PLUGIN. The index wrappers need it to
+                     * call plg_mr_values2keys. */
                 }
             }
         }
