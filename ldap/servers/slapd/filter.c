@@ -488,6 +488,7 @@ get_substring_filter(
         case LDAP_SUBSTRING_INITIAL:
             slapi_log_err(SLAPI_LOG_FILTER, "get_substring_filter", "INITIAL\n");
             if (f->f_sub_initial != NULL) {
+                slapi_ch_free_string(&val);
                 return (LDAP_PROTOCOL_ERROR);
             }
             f->f_sub_initial = val;
@@ -520,6 +521,7 @@ get_substring_filter(
         case LDAP_SUBSTRING_FINAL:
             slapi_log_err(SLAPI_LOG_FILTER, "get_substring_filter", "FINAL\n");
             if (f->f_sub_final != NULL) {
+                slapi_ch_free_string(&val);
                 return (LDAP_PROTOCOL_ERROR);
             }
             f->f_sub_final = val;
@@ -537,6 +539,7 @@ get_substring_filter(
 
         default:
             slapi_log_err(SLAPI_LOG_FILTER, "get_substring_filter", "Unknown tag 0x%lX\n", tag);
+            slapi_ch_free_string(&val);
             return (LDAP_PROTOCOL_ERROR);
         }
     }
