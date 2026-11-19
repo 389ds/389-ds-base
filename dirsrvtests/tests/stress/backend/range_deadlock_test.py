@@ -178,7 +178,9 @@ def range_search_worker(stop_event, inst, thread_id):
     objectClass terms into them, and the exact filter shape (bare vs AND
     form) decides how the server walks the entryusn index.
 
-    ldap.OPERATIONS_ERROR here is the bug symptom and fails the test.
+    A client-visible failure (OPERATIONS_ERROR or BUSY) is counted as load
+    shedding: it is only allowed when the errors log shows an exhausted,
+    retried walk.  A success with an impossible empty result is the bug.
     """
     try:
         conn = open_worker_conn(inst)
@@ -227,7 +229,7 @@ def range_search_worker(stop_event, inst, thread_id):
                 mark_server_crashed()
                 stop_event.set()
                 break
-            except ldap.OPERATIONS_ERROR as e:
+            except (ldap.OPERATIONS_ERROR, ldap.BUSY) as e:
                 record_range_failure(thread_id, filter_str, e)
             except (ldap.SIZELIMIT_EXCEEDED, ldap.TIMELIMIT_EXCEEDED,
                     ldap.ADMINLIMIT_EXCEEDED):
@@ -404,7 +406,7 @@ def tail_search_worker(stop_event, inst, thread_id):
                 mark_server_crashed()
                 stop_event.set()
                 break
-            except ldap.OPERATIONS_ERROR as e:
+            except (ldap.OPERATIONS_ERROR, ldap.BUSY) as e:
                 record_range_failure(thread_id, filter_str, e)
             except (ldap.SIZELIMIT_EXCEEDED, ldap.TIMELIMIT_EXCEEDED,
                     ldap.ADMINLIMIT_EXCEEDED):
@@ -673,7 +675,7 @@ def _finish_and_assert(inst, mon_before=None, log_base=None):
         sample = "\n".join(f"  thread={t} filter={f} err={e}"
                            for t, f, e in range_failures[:10])
         pytest.fail(f"{failures} range search(es) failed with "
-                    f"OPERATIONS_ERROR but only {exhausted} retry exhaustion "
+                    f"a retryable database error but only {exhausted} retry exhaustion "
                     f"notice(s) were logged - failures without a retried, "
                     f"exhausted walk, sample:\n{sample}")
     if failures > searches * MAX_SHED_RATIO:
@@ -860,7 +862,7 @@ def test_entryusn_range_deadlock_ldclt(range_stress_setup):
                 sample = "\n".join(f"  thread={t} filter={f} err={e}"
                                    for t, f, e in range_failures[:10])
                 pytest.fail(f"ldclt exited early AND {len(range_failures)} "
-                            f"range search(es) failed with OPERATIONS_ERROR, "
+                            f"range search(es) failed with a retryable database error, "
                             f"sample:\n{sample}")
             pytest.skip(f"ldclt exited early (rc={ldclt_proc.returncode}) so "
                         f"the write load was not sustained for the full "
@@ -1007,7 +1009,7 @@ def test_entryusn_range_collision_rate(range_stress_setup):
     assert searches > 0, "no searches were performed"
     assert writes > 0, "no writes were performed"
     assert not range_failures, \
-        f"{len(range_failures)} range search(es) failed with OPERATIONS_ERROR"
+        f"{len(range_failures)} range search(es) failed with a retryable database error"
     assert fatal == 0, f"{fatal} search(es) failed with a database error"
     assert exhausted == 0, \
         f"{exhausted} range search(es) exhausted the retry budget"
