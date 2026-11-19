@@ -526,6 +526,22 @@ extensible_candidates(
                                                                                             err, &unindexed, allidslimit)
                                                                     : index_range_read_ext(pb, be, mrTYPE, mrOID, mrOP,
                                                                                            *key, NULL, 0, &txn, err, allidslimit);
+<<<<<<< HEAD
+=======
+                            if (slapi_is_loglevel_set(SLAPI_LOG_FILTER)) {
+                                int lenght_str = key[0]->bv_len;
+
+                                if (key[0]->bv_len > KEY_STR_LGHT) {
+                                    lenght_str = KEY_STR_LGHT;
+                                }
+
+                                strncpy(key_str, key[0]->bv_val, lenght_str);
+                                key_str[lenght_str] = '\0';
+                                slapi_log_err(SLAPI_LOG_FILTER, "extensible_candidates",
+                                              "=> idl (%s) = (%d)\n", key_str,
+                                              (idl3 && idl3->b_nids > 0) ? idl3->b_ids[0] : -1);
+                            }
+>>>>>>> 16d7ae686 (Issue 8141 - Report transient index read failures instead of empty results)
                             if (unindexed) {
                                 int pr_idx = -1;
                                 slapi_pblock_set_flag_operation_notes(pb, SLAPI_OP_NOTE_UNINDEXED);
@@ -549,6 +565,12 @@ extensible_candidates(
                             }
                             if (idl2 == NULL)
                                 break; /* look no further */
+                            if (*err < 0 && *err != DBI_RC_NOTFOUND) {
+                                /* A failed index read makes all later keys
+                                 * unusable. Keep the error so the search
+                                 * fails. Do not return a partial result. */
+                                break;
+                            }
                         }
                         if (idl == NULL) {
                             idl = idl2;
@@ -825,6 +847,7 @@ list_candidates(
             if (f == f_head) {
                 idl = idl_allids(be);
                 idl_set_insert_idl(idl_set, idl);
+                idl = NULL;
             }
             /*
              * Not the first filter - good! Get the indexed type out.
