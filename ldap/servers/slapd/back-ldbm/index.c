@@ -885,6 +885,8 @@ index_read(
     back_txn *txn,
     int *err)
 {
+    /* One-shot lookups call this wrapper. They pass err as an output
+     * parameter. Keep any error that the caller already set. */
     return index_read_ext(be, type, indextype, val, txn, err, NULL);
 }
 
@@ -924,6 +926,18 @@ index_read_ext_allids(
     int is_and = 0;
     unsigned int ai_flags = 0;
 
+    /* A database error from another branch of the same filter stays set.
+     * If it is cleared, a failed candidate list build becomes a silent and
+     * wrong empty result. Only negative DBI_* codes are fatal. Positive
+     * values are LDAP limit results or NEW_IDL_* input flags. */
+    if (*err < 0 && *err != DBI_RC_NOTFOUND) {
+        slapi_log_err(SLAPI_LOG_TRACE, "index_read_ext_allids",
+                      "propagating error %d for %s\n", *err, type);
+        if (unindexed != NULL) {
+            *unindexed = 0;
+        }
+        return idl_alloc(0);
+    }
     *err = 0;
 
     if (unindexed != NULL)
@@ -975,11 +989,16 @@ index_read_ext_allids(
             /* return an empty list */
             return idl_alloc(0);
         } else if (rc) { /* failure */
-            return NULL;
+            *err = rc;
+            return idl_alloc(0);
         } else { /* success */
             rc = idl_append_extend(&idl, id);
             if (rc) { /* failure */
-                return NULL;
+                /* Keep the failure visible to the caller. ENOMEM is
+                 * positive, but the propagation checks treat only negative
+                 * DBI_* codes as fatal. Report it as a DB error. */
+                *err = DBI_RC_OTHER;
+                return idl_alloc(0);
             }
             return idl;
         }
@@ -1282,7 +1301,7 @@ int
 get_suffix_key(Slapi_Backend *be, struct _back_info_index_key *info)
 {
     struct berval bv;
-    int err;
+    int err = 0;
     IDList *idl = NULL;
     ID id;
     int rc = 0;
@@ -1389,6 +1408,15 @@ index_range_read_ext(
         return NULL;
     }
 
+    /* A database error from another branch of the same filter stays set.
+     * If it is cleared, a failed candidate list build becomes a silent and
+     * wrong empty result. Only negative DBI_* codes are fatal. Positive
+     * values are LDAP limit results or NEW_IDL_* input flags. */
+    if (*err < 0 && *err != DBI_RC_NOTFOUND) {
+        slapi_log_err(SLAPI_LOG_TRACE, "index_range_read_ext",
+                      "propagating error %d for %s\n", *err, type);
+        return idl_alloc(0);
+    }
     *err = 0;
 
     prefix = index_index2prefix(indextype);
@@ -1507,7 +1535,7 @@ index_range_read_ext(
                 if (DBI_RC_NOTFOUND == *err) {
                     /* There are no keys in the index so we should return no candidates. */
                     *err = 0;
-                    idl = NULL;
+                    idl = idl_alloc(0);
                     dblayer_value_free(be, &cur_key);
                     dblayer_cursor_op(&dbc, DBI_OP_CLOSE, NULL, NULL);
                     goto error;
@@ -1516,6 +1544,10 @@ index_range_read_ext(
                     slapi_log_err(SLAPI_LOG_ERR,
                                   "index_range_read_ext", "(%s,%s) seek to end of index file err %i\n",
                                   type, prefix, *err);
+                    idl = idl_alloc(0);
+                    dblayer_value_free(be, &cur_key);
+                    dblayer_cursor_op(&dbc, DBI_OP_CLOSE, NULL, NULL);
+                    goto error;
                 }
             } else if (dbi_value_cmp(&upperkey, &cur_key, ai->ai_key_cmp_fn) > 0) {
                 dblayer_value_free(be, &upperkey); /* upper >= last :no need to check upper bound */
@@ -1657,6 +1689,13 @@ index_range_read_ext(
             }
             if (retry_count == IDL_FETCH_RETRY_COUNT) {
                 ldbm_nasty("index_range_read_ext", "Retry count exceeded", 1095, *err);
+                /* Keep the error and drop the partial list. Stop the walk
+                 * so the caller reports the failure, as the new-IDL path
+                 * does. */
+                idl_free(&tmp);
+                idl_free(&idl);
+                idl = idl_alloc(0);
+                break;
             }
             if (!tmp) {
                 if (slapi_is_loglevel_set(LDAP_DEBUG_TRACE)) {
