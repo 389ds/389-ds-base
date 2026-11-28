@@ -447,6 +447,7 @@ void slapi_filter_optimise(Slapi_Filter *f);
                                                   * bind rather than a normal password change */
 #define OP_FLAG_SUBENTRIES_FALSE 0x04000000      /* Normal entries are visible and subentries are not */
 #define OP_FLAG_SUBENTRIES_TRUE 0x08000000       /* Subentries are visible and normal entries are not */
+#define OP_FLAG_SEARCH_ONE_MAPPING_NODE 0x10000000 /* Do not descend into child mapping tree nodes */
 
 /* reverse search states */
 #define REV_STARTED 1

@@ -2270,6 +2270,7 @@ slapi_mapping_tree_select_all(Slapi_PBlock *pb, Slapi_Backend **be_list, Slapi_E
     Slapi_DN *sdn = NULL;
     int flag_partial_result = 0;
     int op_type;
+    int search_one_mapping_node;
 
     if (slapi_atomic_load_32(&mapping_tree_freed, __ATOMIC_RELAXED)) {
         return LDAP_OPERATIONS_ERROR;
@@ -2287,6 +2288,7 @@ slapi_mapping_tree_select_all(Slapi_PBlock *pb, Slapi_Backend **be_list, Slapi_E
         return LDAP_OPERATIONS_ERROR;
     }
     slapi_pblock_get(pb, SLAPI_OPERATION, &op);
+    search_one_mapping_node = operation_is_flag_set(op, OP_FLAG_SEARCH_ONE_MAPPING_NODE);
     target_sdn = operation_get_target_spec(op);
     slapi_pblock_get(pb, SLAPI_OPERATION_TYPE, &op_type);
     slapi_pblock_get(pb, SLAPI_SEARCH_SCOPE, &scope);
@@ -2317,12 +2319,21 @@ slapi_mapping_tree_select_all(Slapi_PBlock *pb, Slapi_Backend **be_list, Slapi_E
         return ret_code;
     }
 
-    ret = slapi_mtn_get_first_be(node_list, &node, pb, &be, &index, &referral, errorbuf, ebuflen, scope);
+    if (search_one_mapping_node) {
+        node = node_list;
+        index = 0;
+        ret = mtn_get_be(node, pb, &be, &index, &referral, errorbuf, ebuflen);
+    } else {
+        ret = slapi_mtn_get_first_be(node_list, &node, pb, &be, &index, &referral, errorbuf, ebuflen, scope);
+    }
 
     while ((node) && (be_index <= BE_LIST_SIZE)) {
         if (ret != LDAP_SUCCESS) {
             /* flag we have problems at least on part of the tree */
             flag_partial_result = 1;
+            if (search_one_mapping_node) {
+                break;
+            }
         } else if ((((!slapi_sdn_issuffix(sdn, slapi_mtn_get_dn(node)) && !slapi_sdn_issuffix(slapi_mtn_get_dn(node), sdn))) ||
                     ((node_list == mapping_tree_root) && node->mtn_private && (scope != LDAP_SCOPE_BASE))) &&
                     (!be || strncmp(be->be_name, DEFBACKEND_NAME, 8)))
@@ -2365,11 +2376,18 @@ slapi_mapping_tree_select_all(Slapi_PBlock *pb, Slapi_Backend **be_list, Slapi_E
         ret = slapi_mtn_get_next_be(node_list, &node, pb, &be, &index,
                                     &referral, errorbuf, ebuflen, scope);
     }
+    /* A failed later backend can end the iterator before the loop sees ret. */
+    if (search_one_mapping_node && ret != LDAP_SUCCESS) {
+        flag_partial_result = 1;
+    }
     mtn_unlock();
     be_list[be_index] = NULL;
     referral_list[referral_index] = NULL;
 
     if (flag_partial_result) {
+        if (search_one_mapping_node) {
+            return LDAP_OPERATIONS_ERROR;
+        }
         /* if no node in active has been found -> return LDAP_OPERATIONS_ERROR
          * but if only part of the nodes are disabled
          * do not return an error to allow directory browser to work OK
