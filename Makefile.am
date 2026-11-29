@@ -1339,7 +1339,6 @@ libback_ldbm_la_SOURCES = ldap/servers/slapd/back-ldbm/ancestorid.c \
 	ldap/servers/slapd/back-ldbm/misc.c \
 	ldap/servers/slapd/back-ldbm/nextid.c \
 	ldap/servers/slapd/back-ldbm/parents.c \
-	ldap/servers/slapd/back-ldbm/rmdb.c \
 	ldap/servers/slapd/back-ldbm/seq.c \
 	ldap/servers/slapd/back-ldbm/sort.c \
 	ldap/servers/slapd/back-ldbm/start.c \

@@ -1129,7 +1129,7 @@ struct slapdplugin
             IFP plg_un_db_dbsize;               /* database size */
             IFP plg_un_db_dbtest;               /* database size */
             IFP plg_un_db_rmdb;                 /* database remove */
-            IFP plg_un_db_register_dn_callback; /* Register a function to call when a operation is applied to a given DN */
+	    IFP plg_un_db_register_dn_callback; /* Register a function to call when a operation is applied to a given DN */
             IFP plg_un_db_register_oc_callback; /* Register a function to call when a operation is applied to a given ObjectClass */
             IFP plg_un_db_init_instance;        /* initializes new db instance */
             int32_t (*plg_un_db_wire_import)(Slapi_PBlock *); /* fast replica update */
@@ -1169,7 +1169,6 @@ struct slapdplugin
 #define plg_dbverify plg_un.plg_un_db.plg_un_db_verify
 #define plg_dbsize plg_un.plg_un_db.plg_un_db_dbsize
 #define plg_dbtest plg_un.plg_un_db.plg_un_db_dbtest
-#define plg_rmdb plg_un.plg_un_db.plg_un_db_rmdb
 #define plg_init_instance plg_un.plg_un_db.plg_un_db_init_instance
 #define plg_wire_import plg_un.plg_un_db.plg_un_db_wire_import
 #define plg_add_schema plg_un.plg_un_db.plg_un_db_add_schema
@@ -1518,7 +1517,6 @@ typedef struct backend
 #define be_db2archive be_database->plg_db2archive
 #define be_dbsize be_database->plg_dbsize
 #define be_dbtest be_database->plg_dbtest
-#define be_rmdb be_database->plg_rmdb
 #define be_result be_database->plg_result
 #define be_init_instance be_database->plg_init_instance
 #define be_cleanup be_database->plg_cleanup
