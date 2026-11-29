@@ -482,9 +482,6 @@ slapi_be_getentrypoint(Slapi_Backend *be, int entrypoint, void **ret_fnptr, Slap
     case SLAPI_PLUGIN_DB_TEST_FN:
         *ret_fnptr = (void *)be->be_dbtest;
         break;
-    case SLAPI_PLUGIN_DB_RMDB_FN:
-        *ret_fnptr = (void *)be->be_rmdb;
-        break;
     case SLAPI_PLUGIN_DB_SEQ_FN:
         *ret_fnptr = (void *)be->be_seq;
         break;
@@ -582,9 +579,6 @@ slapi_be_setentrypoint(Slapi_Backend *be, int entrypoint, void *ret_fnptr, Slapi
         break;
     case SLAPI_PLUGIN_DB_TEST_FN:
         be->be_dbtest = ret_fnptr;
-        break;
-    case SLAPI_PLUGIN_DB_RMDB_FN:
-        be->be_rmdb = ret_fnptr;
         break;
     case SLAPI_PLUGIN_DB_SEQ_FN:
         be->be_seq = ret_fnptr;
