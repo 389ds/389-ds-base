@@ -2838,7 +2838,7 @@ class DirSrv(SimpleLDAPObject, object):
         try:
             result = subprocess.check_output(cmd, encoding='utf-8')
         except subprocess.CalledProcessError as e:
-            if e.returncode == TaskWarning.WARN_SKIPPED_IMPORT_ENTRY:
+            if is_skipped_entry_warning(e.returncode):
                 self.log.debug("Command: %s skipped import entry warning %s",
                                format_cmd_list(cmd), e.returncode)
                 return e.returncode
