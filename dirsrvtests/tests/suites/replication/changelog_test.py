@@ -16,7 +16,8 @@ import subprocess
 import glob
 import re
 from lib389.properties import TASK_WAIT
-from lib389.replica import Changelog, Changelog5, Replicas
+from lib389.replica import Changelog, Changelog5, Replicas, ReplicationManager
+from lib389.tasks import DBCompactTask
 from lib389.idm.user import UserAccounts
 from test389.topologies import topology_m2 as topo
 from lib389._constants import (
@@ -36,6 +37,7 @@ from lib389.utils import (
     ds_is_older,
     ds_supports_new_changelog,
     ensure_bytes,
+    get_default_db_lib,
 )
 
 pytestmark = pytest.mark.tier1
@@ -58,6 +60,44 @@ if DEBUGGING:
 else:
     logging.getLogger(__name__).setLevel(logging.INFO)
 log = logging.getLogger(__name__)
+
+
+@pytest.mark.skipif(get_default_db_lib() != "bdb", reason="Tests online BDB changelog compaction")
+def test_compact_replicated_changelog(topo):
+    """Compact a populated changelog with both replication agreements active.
+
+    :id: f2b607fe-2b32-4a0a-a488-b32ebe12690c
+    :setup: Two suppliers
+    :steps:
+        1. Populate the first supplier's changelog and synchronize the suppliers.
+        2. Submit a changelog-only compaction task and modify the entry on the peer.
+        3. Check the task result and the entry on the first supplier.
+    :expectedresults:
+        1. The entry replicates.
+        2. The peer accepts the update.
+        3. Compaction succeeds and the peer's update replicates back.
+    """
+    s1, s2 = topo.ms["supplier1"], topo.ms["supplier2"]
+    repl = ReplicationManager(DEFAULT_SUFFIX)
+    user = UserAccounts(s1, DEFAULT_SUFFIX).create_test_user(uid=41851)
+    try:
+        for i in range(64):
+            user.replace("description", f"{i} " + "x" * 512)
+        repl.wait_for_replication(s1, s2)
+        peer = UserAccounts(s2, DEFAULT_SUFFIX).get(dn=user.dn)
+        task = DBCompactTask(s1)
+        task.create(properties={"justChangelog": "yes"})
+        peer.replace("description", "updated on supplier2")
+        task.wait(timeout=60)
+        assert task.get_exit_code() == 0
+        assert s1.ds_error_log.match(
+            rf".*{re.escape(DEFAULT_BENAME)}/{re.escape(BDB_CL_FILENAME)} - [0-9]+ pages freed",
+            after_pattern=".*Compacting Replication Changelog:",
+        )
+        repl.wait_for_replication(s2, s1)
+        assert user.get_attr_val_utf8("description") == "updated on supplier2"
+    finally:
+        user.delete()
 
 
 def _check_repl_changelog_backup(instance, backup_dir):

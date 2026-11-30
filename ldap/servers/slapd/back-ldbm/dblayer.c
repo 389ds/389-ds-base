@@ -475,6 +475,12 @@ dblayer_instance_close(backend *be)
     if (NULL == inst)
         return -1;
 
+    if (inst->inst_config_mutex && !dblayer_is_lmdb(be)) {
+        PR_Lock(inst->inst_config_mutex);
+        inst->inst_bdb_compaction = BDB_COMPACTION_CLOSED;
+        PR_Unlock(inst->inst_config_mutex);
+    }
+
     if (!inst->inst_db) {
         be->be_state = BE_STATE_STOPPING;
     }
@@ -652,15 +658,7 @@ int dblayer_get_changelog(backend *be, dbi_db_t ** ppDB, int open_flags)
 
     *ppDB = NULL;
 
-    if (inst->inst_changelog) {
-        /* This means that the pointer is valid, so we should return it. */
-        *ppDB = inst->inst_changelog;
-        return 0;
-    }
-
-    /* only one thread should open the chgangelog, we can use the mutex
-     * for opening the index files.
-     */
+    /* BDB may also close and remove the file while its backend stays online. */
     PR_Lock(inst->inst_handle_list_mutex);
     if (inst->inst_changelog) {
         /* another thread set the handle while we were waiting on the lock */

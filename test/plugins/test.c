@@ -20,6 +20,10 @@ run_plugin_tests(void)
 {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_plugin_hello),
+#ifndef WITH_LIBBDB_RO
+        cmocka_unit_test(test_plugin_bdb_compact_retry),
+        cmocka_unit_test(test_plugin_bdb_busy_maintenance),
+#endif
         cmocka_unit_test_setup_teardown(test_plugin_pwdstorage_pbkdf2_auth,
                                         test_plugin_pwdstorage_nss_setup,
                                         test_plugin_pwdstorage_nss_stop),

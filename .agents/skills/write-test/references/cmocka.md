@@ -1,6 +1,6 @@
 # C Unit Tests (cmocka)
 
-cmocka covers pure in-process C logic (parsers, CSN/clock handling, data structures) in libslapd or a plugin; no server instance is involved. Everything runs in one binary, `test_slapd`. Its source list links `libslapd.la` plus selected plugin libs only — no back-ldbm source is in it, so backend code is exercised by pytest, not cmocka.
+cmocka runs in-process C tests in `test_slapd`. Writable BDB builds also link the backend plugin. `test/plugins/bdb/compact.c` covers compaction transactions, writer access between retries, scheduled sweeps that overlap manual compaction, and environment close. `test/plugins/bdb/archive.c` covers preservation of both backup generations and instance ownership when maintenance is rejected. Backend integration tests use pytest.
 
 ## The four required edits
 
