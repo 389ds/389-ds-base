@@ -171,7 +171,7 @@ struct sock_elem {
 struct dyncerts {
     Slapi_DN suffix_sdn;
     Slapi_Backend *be;
-    Slapi_RWLock *rwlock;           /* Protects cert_ht + cached_aci + sockets */
+    Slapi_RWLock *rwlock;           /* Protects cert_ht + cached_aci (with aci_mutex) + sockets */
     PLHashTable *cert_ht;           /* fullnickname -> dyncert_ht_entry_t* */
     Slapi_Value **cached_aci;       /* Deep-copied ACI values from cn=encryption,cn=config */
     struct sock_elem *sockets;      /* Secure sockets (needed to get the pin) */

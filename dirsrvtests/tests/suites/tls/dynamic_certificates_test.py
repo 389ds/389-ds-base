@@ -36,13 +36,19 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography import x509
 from cryptography.x509.oid import NameOID, ExtensionOID
 from lib389.cli_base import FakeArgs
-from lib389._constants import DN_DM, PW_DM
+from lib389._constants import DEFAULT_SUFFIX, DN_DM, PW_DM
+from lib389.config import Encryption
 from lib389.dseldif import DSEldif
+from lib389._mapped_object import DSLdapObject
+from lib389.idm.account import Anonymous
+from lib389.idm.user import UserAccounts
+from ldap.filter import escape_filter_chars
 from test389.topologies import topology_st as topo
 from lib389.utils import ds_is_older, ensure_str, pem_to_der, rpm_is_older
 from lib389.dyncerts import (
     DynamicCerts, DynamicCert, DYNCERT_SUFFIX,
-    DYCATTR_CN, DYCATTR_CERTDER, DYCATTR_PKEYDER )
+    DYCATTR_CN, DYCATTR_CERTDER, DYCATTR_PKEYDER, DYCATTR_TRUST,
+    DYCATTR_SUBJECT, DYCATTR_ISCA )
 from tempfile import NamedTemporaryFile
 
 pytestmark = pytest.mark.tier1
@@ -1548,6 +1554,404 @@ def test_add_delete_certificate_loop(topo, setup_tls):
     finally:
         if not DEBUGGING:
             shutil.rmtree(dir, ignore_errors=True)
+
+
+class DynCertsEnv:
+    """Common environment of the dynamic certificates ACL tests:
+    a CA certificate added by Directory Manager.
+    cleanup() restores the aci of cn=encryption,cn=config, removes the
+    test certificates and users, and closes the connections.
+    """
+
+    def __init__(self, inst, dirname, nick):
+        self.dir = dirname
+        os.makedirs(self.dir, 0o700, exist_ok=True)
+        self.inst = inst
+        self.dyncerts = DynamicCerts(inst)
+        self.encryption = Encryption(inst)
+        self.orig_aci = self.get_aci()
+        self.nicks = [nick]
+        self.users = []
+        self.conns = []
+        self.existing_ca = RSA_Certificate.generateRootCA(nick)
+        self.existing_ca.save(self.dir)
+
+        log.info("Add a CA certificate as Directory Manager")
+        self.dyncerts.add_cert(self.existing_ca.pem, nick, ca=True)
+        existing_cert = self.dyncerts.get_cert_obj(nick)
+        assert existing_cert is not None
+        self.orig_trust = existing_cert.get_attr_val_utf8(DYCATTR_TRUST)
+        self.existing_dn = existing_cert.dn
+        self.subject = existing_cert.get_attr_val_utf8(DYCATTR_SUBJECT)
+        assert self.subject
+
+    def get_aci(self):
+        return sorted(self.encryption.get_attr_vals_bytes('aci'))
+
+    def restore_aci(self):
+        if self.get_aci() != self.orig_aci:
+            if self.orig_aci:
+                self.encryption.replace('aci', self.orig_aci)
+            else:
+                self.encryption.remove_all('aci')
+
+    def add_user(self, uid, password):
+        user = UserAccounts(self.inst, DEFAULT_SUFFIX).create_test_user(uid=uid)
+        self.users.append(user)
+        user.set('userPassword', password)
+        return user
+
+    def bind(self, account, *args):
+        """Open a connection bound as account (closed by cleanup)"""
+        conn = account.bind(*args)
+        self.conns.append(conn)
+        return conn
+
+    def cleanup(self):
+        for conn in self.conns:
+            # The connection may already be closed (or the server restarted)
+            with suppress(Exception):
+                conn.close()
+        # Restore the original state even if an operation succeeded
+        self.restore_aci()
+        for nick in self.nicks:
+            if self.dyncerts.get_cert_obj(nick) is not None:
+                self.dyncerts.del_cert(nick)
+        for user in self.users:
+            with suppress(ldap.NO_SUCH_OBJECT):
+                user.delete()
+        if not DEBUGGING:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class AnonDynCertsEnv(DynCertsEnv):
+    """DynCertsEnv with an anonymous connection and a second CA certificate
+    (not added) used by the anonymous tests
+    """
+
+    EXISTING_NICK = 'TestAnon_CA_Existing'
+    NEW_NICK = 'TestAnon_CA_New'
+    RENAMED_NICK = 'TestAnon_CA_Renamed'
+
+    def __init__(self, inst):
+        super().__init__(inst, '/tmp/dyncert_anonymous_test', self.EXISTING_NICK)
+        self.nicks += [self.NEW_NICK, self.RENAMED_NICK]
+        self.new_ca = RSA_Certificate.generateRootCA(self.NEW_NICK)
+        self.new_ca.save(self.dir)
+        log.info("Open an anonymous connection")
+        self.anon_inst = self.bind(Anonymous(inst))
+
+    def get_trust(self):
+        cert = self.dyncerts.get_cert_obj(self.EXISTING_NICK)
+        return cert.get_attr_val_utf8(DYCATTR_TRUST) if cert else None
+
+    def restore_certs(self):
+        """Remove test certificates and re-add the original one"""
+        for nick in (self.NEW_NICK, self.RENAMED_NICK):
+            if self.dyncerts.get_cert_obj(nick) is not None:
+                self.dyncerts.del_cert(nick)
+        if self.dyncerts.get_cert_obj(self.EXISTING_NICK) is None:
+            self.dyncerts.add_cert(self.existing_ca.pem, self.EXISTING_NICK, ca=True)
+        if self.get_trust() != self.orig_trust:
+            self.dyncerts.edit_cert_trust(self.EXISTING_NICK, self.orig_trust)
+
+
+@pytest.fixture(scope="function")
+def anon_dyncerts_env(setup_tls):
+    """Add a CA certificate and open an anonymous connection, then restore
+    the original configuration
+    """
+    env = AnonDynCertsEnv(setup_tls)
+    yield env
+    env.cleanup()
+
+
+@pytest.fixture(scope="function")
+def aci_dyncerts_env(setup_tls):
+    """Add a CA certificate, a test user and a baseline aci on
+    cn=encryption,cn=config, then restore the original configuration
+    """
+    env = DynCertsEnv(setup_tls, '/tmp/dyncert_search_aci_test', 'TestSearchAci_CA')
+    env.user_pw = 'Dyncert_Search_Pw1'
+    env.user = env.add_user(4242, env.user_pw)
+    env.baseline_aci = ('(targetattr="cn")(version 3.0; acl "dyncert baseline"; '
+                        'allow (read) userdn="ldap:///cn=nobody,cn=config";)')
+    env.encryption.add('aci', env.baseline_aci)
+    yield env
+    env.cleanup()
+
+
+def test_anonymous_cannot_configure_dynamic_certificates(topo, anon_dyncerts_env):
+    """Test that an anonymous connection cannot configure dynamic certificates
+
+    :id: 69b2287d-edac-49b6-b90d-01dfeb61dfe7
+    :setup: Standalone Instance with TLS enabled
+    :steps:
+        1. As Directory Manager, add a CA certificate dynamically
+        2. Open an anonymous connection
+        3. Anonymously add a new certificate
+        4. Anonymously modify the trust flags of the existing certificate
+        5. Anonymously rename the existing certificate
+        6. Anonymously delete the existing certificate
+        7. Anonymously modify the aci of the cn=dynamiccertificates container
+        8. After each anonymous operation not rejected with insufficient
+           access, check as Directory Manager whether the configuration
+           was really changed, then restore it
+        9. Check that no anonymous operation was accepted
+    :expectedresults:
+        1. Certificate is added
+        2. Anonymous bind succeeds
+        3. Add is rejected with insufficient access
+        4. Modify is rejected with insufficient access
+        5. Rename is rejected with insufficient access
+        6. Delete is rejected with insufficient access
+        7. Modify is rejected with insufficient access
+        8. The report tells whether the configuration was changed or not
+        9. All anonymous operations were rejected with insufficient access
+    """
+    env = anon_dyncerts_env
+    anon_aci = ('(targetattr="*")(version 3.0; acl "anonymous dyncert test"; '
+                'allow (all) userdn="ldap:///anyone";)')
+    anon_dyncerts = DynamicCerts(env.anon_inst)
+    failures = []
+
+    def attempt(desc, operation, changes):
+        """Run an anonymous operation that must be rejected.
+
+        If it is not rejected with INSUFFICIENT_ACCESS, check as Directory
+        Manager whether the configuration was really changed, record the
+        failure and restore the original configuration.
+        """
+        log.info(f"Anonymous {desc} must fail")
+        try:
+            operation()
+            outcome = "succeeded"
+        except ldap.INSUFFICIENT_ACCESS:
+            log.info(f"Anonymous {desc} rejected with INSUFFICIENT_ACCESS")
+            return
+        except Exception as e:
+            outcome = f"failed with {type(e).__name__}: {e}"
+        changed = changes()
+        if changed:
+            msg = f"Anonymous {desc} {outcome} and REALLY CHANGED the configuration: {changed}"
+        else:
+            msg = (f"Anonymous {desc} {outcome} instead of INSUFFICIENT_ACCESS "
+                   "but the configuration was not changed")
+        log.error(msg)
+        failures.append(msg)
+        env.restore_aci()
+        env.restore_certs()
+
+    def add_changes():
+        if env.dyncerts.get_cert_obj(env.NEW_NICK) is not None:
+            return f"certificate {env.NEW_NICK} was added"
+        return None
+
+    def trust_changes():
+        trust = env.get_trust()
+        if trust != env.orig_trust:
+            return f"trust flags changed from {env.orig_trust} to {trust}"
+        return None
+
+    def rename_changes():
+        changes = []
+        if env.dyncerts.get_cert_obj(env.RENAMED_NICK) is not None:
+            changes.append(f"certificate {env.RENAMED_NICK} exists")
+        if env.dyncerts.get_cert_obj(env.EXISTING_NICK) is None:
+            changes.append(f"certificate {env.EXISTING_NICK} is missing")
+        return ", ".join(changes) or None
+
+    def delete_changes():
+        if env.dyncerts.get_cert_obj(env.EXISTING_NICK) is None:
+            return f"certificate {env.EXISTING_NICK} was deleted"
+        return None
+
+    def aci_changes():
+        aci = env.get_aci()
+        if aci != env.orig_aci:
+            return f"cn=encryption,cn=config aci changed from {env.orig_aci} to {aci}"
+        return None
+
+    # Use the known DN: anonymous may not be allowed to search the entry
+    def anon_cert():
+        return DynamicCert(env.anon_inst, env.existing_dn)
+
+    attempt("add of a certificate",
+            lambda: anon_dyncerts.add_cert(env.new_ca.pem, env.NEW_NICK, ca=True),
+            add_changes)
+    attempt("modify of trust flags",
+            lambda: anon_cert().edit_trust('C,,'),
+            trust_changes)
+    attempt("rename of a certificate",
+            lambda: anon_cert().rename(f'{DYCATTR_CN}={env.RENAMED_NICK}'),
+            rename_changes)
+    attempt("delete of a certificate",
+            lambda: anon_cert().delete(),
+            delete_changes)
+    attempt("modify of the container aci",
+            lambda: DSLdapObject(env.anon_inst, DYNCERT_SUFFIX).replace('aci', anon_aci),
+            aci_changes)
+
+    assert not failures, "\n".join(failures)
+
+
+def visible_entries(conn, base, scope, filterstr):
+    """Return the entries a connection can see, keyed by lowercase DN"""
+    try:
+        entries = DSLdapObject(conn, base).search(scope=scope, filter=filterstr)
+    except ldap.NO_SUCH_OBJECT:
+        return {}
+    return {ensure_str(e.dn).lower(): e for e in entries}
+
+
+def test_anonymous_cannot_search_dynamic_certificates(topo, anon_dyncerts_env):
+    """Test that an anonymous connection cannot read dynamic certificates
+
+    :id: 34d4fc73-19ca-4712-9633-8c37178a0b8d
+    :setup: Standalone Instance with TLS enabled
+    :steps:
+        1. As Directory Manager, add a CA certificate dynamically
+        2. As Directory Manager, run a set of searches (base, one level and
+           subtree scopes, filters on cn, subject and isCA attributes)
+        3. Open an anonymous connection
+        4. Run the same searches anonymously
+    :expectedresults:
+        1. Certificate is added
+        2. Every search returns the certificate (or the container entry
+           for the base search on the container)
+        3. Anonymous bind succeeds
+        4. No search returns any entry
+    """
+    env = anon_dyncerts_env
+    cert_dn = env.existing_dn.lower()
+    searches = [
+        (DYNCERT_SUFFIX, 'base', '(objectclass=*)', DYNCERT_SUFFIX),
+        (DYNCERT_SUFFIX, 'one', '(objectclass=*)', cert_dn),
+        (DYNCERT_SUFFIX, 'subtree', '(objectclass=*)', cert_dn),
+        (DYNCERT_SUFFIX, 'subtree', f'({DYCATTR_CN}={env.EXISTING_NICK})', cert_dn),
+        (DYNCERT_SUFFIX, 'subtree',
+         f'({DYCATTR_SUBJECT}={escape_filter_chars(env.subject)})', cert_dn),
+        (DYNCERT_SUFFIX, 'subtree', f'({DYCATTR_ISCA}=TRUE)', cert_dn),
+        (cert_dn, 'base', '(objectclass=*)', cert_dn),
+    ]
+
+    log.info("Check that Directory Manager sees the entries")
+    for base, scope, filterstr, expected_dn in searches:
+        found = visible_entries(env.inst, base, scope, filterstr)
+        assert expected_dn.lower() in found, \
+            f"Directory Manager search {base} {scope} {filterstr} did not return {expected_dn}"
+
+    log.info("Check that anonymous does not see any entry")
+    for base, scope, filterstr, _ in searches:
+        found = visible_entries(env.anon_inst, base, scope, filterstr)
+        log.info(f"Anonymous search {base} {scope} {filterstr} returned {list(found)}")
+        assert not found, \
+            f"Anonymous search {base} {scope} {filterstr} returned {list(found)}"
+
+
+@pytest.mark.parametrize("aci_entry", ["container", "encryption"])
+def test_dynamic_certificates_search_follows_acis(topo, aci_dyncerts_env, aci_entry):
+    """Test that searching dynamic certificates honors the ACIs
+
+    :id: 030f6448-3cb1-4375-ae43-2bcdce3a9a31
+    :parametrized: yes
+    :setup: Standalone Instance with TLS enabled
+    :steps:
+        1. As Directory Manager, add a CA certificate dynamically, create
+           a test user and add a baseline aci on cn=encryption,cn=config
+        2. Search the certificates as the test user
+        3. Add an aci granting the user read access on cn and objectClass
+           only (on cn=dynamiccertificates or on cn=encryption,cn=config)
+        4. Search the certificate by cn as the test user
+        5. Search the certificate by subject as the test user
+        6. Replace the aci by one granting read access on all attributes
+        7. Search the certificate by subject and read
+           cn=encryption,cn=config as the test user
+        8. Restart the instance and search the certificate by subject
+           as the test user
+        9. Remove the aci
+        10. Search the certificates and cn=encryption,cn=config as the test user
+        11. Check the baseline aci on cn=encryption,cn=config
+    :expectedresults:
+        1. Success
+        2. No entry is returned
+        3. Success
+        4. The certificate is returned without its subject attribute
+        5. No entry is returned (the filter cannot test unreadable attributes)
+        6. Success
+        7. The certificate is returned with its subject attribute and
+           cn=encryption,cn=config is readable (the aci is mirrored there)
+        8. The certificate is still returned after the restart
+        9. Success
+        10. No entry is returned
+        11. The baseline aci is still present
+    """
+    env = aci_dyncerts_env
+    inst = env.inst
+    encryption = env.encryption
+    cert_dn = env.existing_dn.lower()
+    cn_filter = f'({DYCATTR_CN}={env.nicks[0]})'
+    subject_filter = f'({DYCATTR_SUBJECT}={escape_filter_chars(env.subject)})'
+    partial_aci = ('(targetattr="cn || objectClass")(version 3.0; '
+                   'acl "dyncert partial read"; allow (read, search, compare) '
+                   f'userdn="ldap:///{env.user.dn}";)')
+    full_aci = ('(targetattr="*")(version 3.0; acl "dyncert full read"; '
+                'allow (read, search, compare) '
+                f'userdn="ldap:///{env.user.dn}";)')
+
+    if aci_entry == "container":
+        aci_obj = DSLdapObject(inst, DYNCERT_SUFFIX)
+    else:
+        aci_obj = encryption
+
+    user_inst = env.bind(env.user, env.user_pw)
+
+    log.info("Without aci, the user does not see any entry")
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', '(objectclass=*)')
+    assert not found, f"User sees {list(found)} without aci"
+
+    log.info(f"Grant read access on cn and objectClass (aci on {aci_entry})")
+    aci_obj.add('aci', partial_aci)
+
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', cn_filter)
+    assert cert_dn in found, f"User does not see {cert_dn} with partial read aci"
+    assert not found[cert_dn].hasAttr(DYCATTR_SUBJECT), \
+        "User reads the subject attribute with partial read aci"
+
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', subject_filter)
+    assert not found, \
+        f"User can filter on the unreadable subject attribute: {list(found)}"
+
+    log.info(f"Current aci is {aci_obj.get_attr_vals_utf8('aci')}")
+    log.info("Grant read access on all attributes")
+    aci_obj.remove('aci', partial_aci)
+    aci_obj.add('aci', full_aci)
+
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', subject_filter)
+    assert cert_dn in found, f"User does not see {cert_dn} with full read aci"
+    assert found[cert_dn].hasAttr(DYCATTR_SUBJECT), \
+        "User cannot read the subject attribute with full read aci"
+    found = visible_entries(user_inst, encryption.dn, 'base', '(objectclass=*)')
+    assert encryption.dn.lower() in found, \
+        "User cannot read cn=encryption,cn=config with full read aci"
+
+    log.info("Check that the aci is still honored after a restart")
+    user_inst.close()
+    inst.restart()
+    user_inst = env.bind(env.user, env.user_pw)
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', subject_filter)
+    assert cert_dn in found, f"User does not see {cert_dn} after restart"
+
+    log.info("Remove the aci")
+    aci_obj.remove('aci', full_aci)
+
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', '(objectclass=*)')
+    assert not found, f"User still sees {list(found)} after removing the aci"
+    found = visible_entries(user_inst, encryption.dn, 'base', '(objectclass=*)')
+    assert not found, "User still reads cn=encryption,cn=config after removing the aci"
+
+    log.info("Check that the baseline aci was preserved")
+    assert env.baseline_aci in encryption.get_attr_vals_utf8('aci')
 
 
 if __name__ == '__main__':
