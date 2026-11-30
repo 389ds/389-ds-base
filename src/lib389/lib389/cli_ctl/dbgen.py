@@ -191,7 +191,7 @@ def dbgen_create_users(inst, log, args):
         validate_ldif_file(args.ldif_file)
 
     display_args(log, args)
-    dbgen_users(inst, args.number, args.ldif_file, args.suffix, generic=args.generic, parent=args.parent, startIdx=args.start_idx, rdnCN=False, pseudol10n=args.localize)
+    dbgen_users(inst, args.number, args.ldif_file, args.suffix, generic=args.generic, parent=args.parent, startIdx=args.start_idx, rdnCN=args.rdn_cn, pseudol10n=args.localize)
     log.info(f"Successfully created LDIF file: {args.ldif_file}")
 
 

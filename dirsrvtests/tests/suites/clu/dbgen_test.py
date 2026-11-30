@@ -134,6 +134,54 @@ def test_dsconf_dbgen_users(topology_st, set_log_file_and_ldif):
 
 
 @pytest.mark.skipif(ds_is_older("1.4.3"), reason="Not implemented")
+def test_dsconf_dbgen_users_rdn_cn(topology_st, set_log_file_and_ldif):
+    """Test ldifgen (formerly dbgen) honors --rdn-cn to use "cn" as the RDN
+
+    :id: cd84bd0c-037b-4595-be9e-096973b8a006
+    :setup: Standalone instance
+    :steps:
+         1. Run ldifgen (non-generic) to generate a users ldif with rdn_cn=True
+         2. Check the generated ldif uses "cn" as the entry RDN, not "uid"
+         3. Check the generated user DNs are unique
+    :expectedresults:
+         1. Success
+         2. Entry DNs are "cn=..."; no generated user entry uses a "uid=..." RDN
+         3. All generated user DNs are unique (repeated random name pairs do
+            not collide into duplicate DNs)
+    """
+
+    standalone = topology_st.standalone
+
+    args = FakeArgs()
+    args.suffix = DEFAULT_SUFFIX
+    args.parent = 'ou=people,dc=example,dc=com'
+    args.number = 200
+    args.rdn_cn = True
+    args.generic = False
+    args.start_idx = 50
+    args.localize = False
+    args.ldif_file = ldif_file
+
+    log.info('Run ldifgen to create users ldif with rdn-cn=True')
+    dbgen_create_users(standalone, log, args)
+
+    log.info('Check if file exists')
+    assert os.path.exists(ldif_file)
+
+    log.info('Check the generated LDIF uses "cn" as the RDN, not "uid"')
+    with open(ldif_file, 'r') as f:
+        ldif_content = f.read()
+    # Before the fix the RDN was hardcoded to "uid" regardless of --rdn-cn
+    user_dns = [line for line in ldif_content.splitlines()
+                if line.startswith('dn: cn=')]
+    assert user_dns
+    assert 'dn: uid=' not in ldif_content
+    # Non-generic generation picks random name pairs that can repeat; the
+    # cn RDN must still be unique so no entries are dropped on import.
+    assert len(user_dns) == len(set(user_dns))
+
+
+@pytest.mark.skipif(ds_is_older("1.4.3"), reason="Not implemented")
 def test_dsconf_dbgen_groups(topology_st, set_log_file_and_ldif):
     """Test ldifgen (formerly dbgen) tool to create ldif with group
 
