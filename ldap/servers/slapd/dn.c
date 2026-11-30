@@ -982,6 +982,11 @@ slapi_dn_normalize_ext(char *src, size_t src_len, char **dest, size_t *dest_len)
                             sort_rdn_avs(subrdn_avs,
                                          subrdn_av_count, 1);
                         }
+                        if (subrdn_av_count > 0) {
+                            reset_rdn_avs(&subrdn_avs,
+                                          &subrdn_av_count);
+                            subtypestart = NULL;
+                        }
                     }
 
                     state = B4SEPARATOR;
@@ -1145,6 +1150,10 @@ bail:
         /* Code is ok because rdn_avs is freed only if it has grown */
         /* coverity[incorrect_free] */
         reset_rdn_avs(&rdn_avs, &rdn_av_count);
+    }
+    if (subrdn_av_count > 0) {
+        /* coverity[incorrect_free] */
+        reset_rdn_avs(&subrdn_avs, &subrdn_av_count);
     }
     if (rc < 0) {
         if (dest != NULL) {
