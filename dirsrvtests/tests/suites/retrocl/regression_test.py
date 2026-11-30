@@ -20,7 +20,8 @@ from lib389.idm.user import UserAccounts
 from lib389.plugins import RetroChangelogPlugin
 from lib389.properties import LOG_ACCESS_LEVEL
 from lib389.rootdse import RootDSE
-from lib389.utils import ensure_bytes
+from lib389.tasks import BackupTask
+from lib389.utils import ensure_bytes, get_default_db_lib
 from test389.topologies import topology_st
 
 pytestmark = pytest.mark.tier1
@@ -229,6 +230,89 @@ def test_retrocl_trim_no_deadlock_with_updates(retrocl_fast_trim_setup):
 
     for user in test_users:
         user.delete()
+
+
+def _run_updates_without_stall(inst, duration=30, stall_limit=15, workers=8):
+    """Modify entries from several threads and fail if updates stop completing"""
+    users = UserAccounts(inst, DEFAULT_SUFFIX)
+    test_users = [users.create_test_user(uid=7400 + i) for i in range(16)]
+    dns = [user.dn for user in test_users]
+
+    stop = threading.Event()
+    threads = [RetroclModifyThread(inst, dns, stop) for _ in range(workers)]
+    try:
+        log.info(f'Modify the users from {workers} threads for {duration}s')
+        for thread in threads:
+            thread.start()
+        start = last_progress = time.time()
+        last_done = -1
+        while time.time() - start < duration:
+            time.sleep(1)
+            done = sum(thread.done for thread in threads)
+            if done != last_done:
+                last_done, last_progress = done, time.time()
+            assert time.time() - last_progress < stall_limit, \
+                f'No update completed for {stall_limit}s after {done} updates: ' \
+                'writes deadlocked'
+    finally:
+        stop.set()
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(timeout=35)
+        for user in test_users:
+            user.delete()
+    return last_done
+
+
+@pytest.mark.skipif(get_default_db_lib() != 'mdb', reason='The lock order change is lmdb-specific')
+def test_retrocl_trim_no_deadlock_with_global_backend_lock(retrocl_fast_trim_setup):
+    """Trimming must not deadlock with updates when the global backend lock is on
+
+    :id: 6d0b6f56-6f4f-4d27-9b7c-3ad1a0ea0d21
+    :setup: Standalone lmdb instance, retro changelog maxage 5s, trim interval 1s,
+        nsslapd-global-backend-lock on
+    :steps:
+        1. Enable the global backend lock
+        2. Modify the test users from several threads for 30 seconds while the
+           retro changelog is trimmed
+        3. Check that updates keep completing
+    :expectedresults:
+        1. Success
+        2. Success
+        3. No 15 seconds window without a completed update (no deadlock)
+    """
+    inst = retrocl_fast_trim_setup.standalone
+    inst.config.set('nsslapd-global-backend-lock', 'on')
+    try:
+        _run_updates_without_stall(inst)
+    finally:
+        inst.config.set('nsslapd-global-backend-lock', 'off')
+
+
+@pytest.mark.skipif(get_default_db_lib() != 'mdb', reason='The lock order change is lmdb-specific')
+def test_retrocl_trim_no_deadlock_after_online_backup(retrocl_fast_trim_setup):
+    """An online backup must not reset the lmdb lock order (li_flags)
+
+    :id: 0f0a5a1b-2a4e-4c8f-8f6e-7b0d1c9e4a13
+    :setup: Standalone lmdb instance, retro changelog maxage 5s, trim interval 1s
+    :steps:
+        1. Run an online backup
+        2. Modify the test users from several threads for 30 seconds while the
+           retro changelog is trimmed
+        3. Check that updates keep completing
+    :expectedresults:
+        1. Success
+        2. Success
+        3. No 15 seconds window without a completed update (no deadlock)
+    """
+    inst = retrocl_fast_trim_setup.standalone
+    archive = os.path.join(inst.ds_paths.backup_dir, 'retrocl-lock-order-test')
+    backup_task = BackupTask(inst)
+    backup_task.create(properties={'nsArchiveDir': archive})
+    backup_task.wait()
+    assert backup_task.get_exit_code() == 0
+
+    _run_updates_without_stall(inst)
 
 
 if __name__ == '__main__':

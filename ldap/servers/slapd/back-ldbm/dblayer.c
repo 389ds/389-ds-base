@@ -786,15 +786,72 @@ dblayer_lock_inside_txn(struct ldbminfo *li)
     return DBLOCK_INSIDE_TXN(li) || (li->li_flags & LI_LMDB_IMPL);
 }
 
+/*
+ * The global backend lock must stay the outermost lock.  dse_add() and
+ * dse_modify() hold it while they run callbacks that can start a backend and
+ * so begin a write transaction (ldbm_instance_postadd_instance_entry_callback
+ * -> dbmdb_open_all_files), while an update that takes the backend lock before
+ * the transaction would wait for the global lock with the lmdb writer held.
+ * Lock order everywhere: global -> writer -> instance.
+ */
+static void
+dblayer_lock_global(void)
+{
+    if (global_backend_lock_requested()) {
+        global_backend_lock_lock();
+    }
+}
+
+static void
+dblayer_unlock_global(void)
+{
+    if (global_backend_lock_requested()) {
+        global_backend_lock_unlock();
+    }
+}
+
+static void
+dblayer_lock_instance(backend *be)
+{
+    ldbm_instance *inst;
+
+    PR_ASSERT(NULL != be);
+    inst = (ldbm_instance *)be->be_instance_info;
+    PR_ASSERT(NULL != inst);
+    if (NULL != inst->inst_db_mutex) {
+        PR_EnterMonitor(inst->inst_db_mutex);
+    }
+}
+
+static void
+dblayer_unlock_instance(backend *be)
+{
+    ldbm_instance *inst;
+
+    PR_ASSERT(NULL != be);
+    inst = (ldbm_instance *)be->be_instance_info;
+    PR_ASSERT(NULL != inst);
+    if (NULL != inst->inst_db_mutex) {
+        PR_ExitMonitor(inst->inst_db_mutex);
+    }
+}
+
 int
 dblayer_txn_begin(backend *be, back_txnid parent_txn, back_txn *txn)
 {
     struct ldbminfo *li = (struct ldbminfo *)be->be_database->plg_private;
     int rc = 0;
     if (dblayer_lock_inside_txn(li)) {
+        if (SERIALLOCK(li)) {
+            dblayer_lock_global();
+        }
         rc = dblayer_txn_begin_ext(li, parent_txn, txn, PR_TRUE);
-        if (!rc && SERIALLOCK(li)) {
-            dblayer_lock_backend(be);
+        if (SERIALLOCK(li)) {
+            if (rc) {
+                dblayer_unlock_global();
+            } else {
+                dblayer_lock_instance(be);
+            }
         }
     } else {
         if (SERIALLOCK(li)) {
@@ -835,9 +892,12 @@ dblayer_txn_commit(backend *be, back_txn *txn)
     int rc;
     if (dblayer_lock_inside_txn(li)) {
         if (SERIALLOCK(li)) {
-            dblayer_unlock_backend(be);
+            dblayer_unlock_instance(be);
         }
         rc = dblayer_txn_commit_ext(li, txn, PR_TRUE);
+        if (SERIALLOCK(li)) {
+            dblayer_unlock_global();
+        }
     } else {
         rc = dblayer_txn_commit_ext(li, txn, PR_TRUE);
         if (SERIALLOCK(li)) {
@@ -874,9 +934,12 @@ dblayer_txn_abort(backend *be, back_txn *txn)
     int rc;
     if (dblayer_lock_inside_txn(li)) {
         if (SERIALLOCK(li)) {
-            dblayer_unlock_backend(be);
+            dblayer_unlock_instance(be);
         }
         rc = dblayer_txn_abort_ext(li, txn, PR_TRUE);
+        if (SERIALLOCK(li)) {
+            dblayer_unlock_global();
+        }
     } else {
         rc = dblayer_txn_abort_ext(li, txn, PR_TRUE);
         if (SERIALLOCK(li)) {
@@ -912,36 +975,15 @@ dblayer_txn_abort_all(struct ldbminfo *li, back_txn *txn)
 void
 dblayer_lock_backend(backend *be)
 {
-    ldbm_instance *inst;
-
-    PR_ASSERT(NULL != be);
-    if (global_backend_lock_requested()) {
-        global_backend_lock_lock();
-    }
-    inst = (ldbm_instance *)be->be_instance_info;
-    PR_ASSERT(NULL != inst);
-
-    if (NULL != inst->inst_db_mutex) {
-        PR_EnterMonitor(inst->inst_db_mutex);
-    }
+    dblayer_lock_global();
+    dblayer_lock_instance(be);
 }
 
 void
 dblayer_unlock_backend(backend *be)
 {
-    ldbm_instance *inst;
-
-    PR_ASSERT(NULL != be);
-    inst = (ldbm_instance *)be->be_instance_info;
-    PR_ASSERT(NULL != inst);
-
-    if (NULL != inst->inst_db_mutex) {
-        PR_ExitMonitor(inst->inst_db_mutex);
-    }
-
-    if (global_backend_lock_requested()) {
-        global_backend_lock_unlock();
-    }
+    dblayer_unlock_instance(be);
+    dblayer_unlock_global();
 }
 
 
