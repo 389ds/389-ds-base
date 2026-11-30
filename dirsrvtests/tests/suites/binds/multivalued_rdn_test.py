@@ -13,6 +13,7 @@ import ldap
 import pytest
 
 from lib389._constants import DEFAULT_SUFFIX
+from lib389.idm.account import Account
 from lib389.idm.directorymanager import DirectoryManager
 from lib389.idm.user import UserAccounts
 from test389.topologies import topology_st as topo
@@ -32,6 +33,13 @@ WRONG_BIND_PASSWORD = 'not_the_right_password'
 def _multivalued_cn_rdn(num_components):
     """Return an RDN with num_components cn= AVAs joined by '+'."""
     return '+'.join('cn={}'.format(n) for n in range(num_components))
+
+
+def _quoted_member_search_base(index):
+    """Base DN like member=\"cn=N+cn=2+...+cn=12\" (ASAN reproducer shape)."""
+    cn_parts = ['cn={}'.format(index)]
+    cn_parts.extend('cn={}'.format(n) for n in range(2, 13))
+    return 'member="{}"'.format('+'.join(cn_parts))
 
 
 def _user_properties(num_components, uid_suffix, user_password=None):
@@ -145,3 +153,24 @@ def test_multivalued_rdn_bind(topo):
             except ldap.LDAPError as exc:
                 log.warning('cleanup delete of %s failed: %s', user.dn,
                             str(exc))
+
+
+def test_multivalued_rdn_quoted_dn_search_base(topo):
+    """Exercise DN normalization for quoted multivalued RDNs on search base
+
+    :id: 8e354e5a-7fdc-4823-8b04-4d4f85826420
+    :setup: Standalone instance
+    :steps:
+        1. Issue repeated base searches using a quoted member DN with
+           twelve cn AVAs (slapi_dn_normalize_ext subrdn_av path)
+    :expectedresults:
+        1. Server accepts the operations without error (entry may be absent)
+    """
+    inst = topo.standalone
+    for i in range(1, 11):
+        base = _quoted_member_search_base(i)
+        probe = Account(inst, dn=base)
+        try:
+            probe.search(scope='base', filter='(objectClass=*)')
+        except ldap.NO_SUCH_OBJECT:
+            pass
