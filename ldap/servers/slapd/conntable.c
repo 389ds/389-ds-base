@@ -290,7 +290,7 @@ connection_table_abandon_all_operations(Connection_Table *ct)
         for (size_t i = 0; i < ct->list_size; i++) {
             if (ct->c[ct_list][i].c_state != CONN_STATE_FREE) {
                 pthread_mutex_lock(&(ct->c[ct_list][i].c_mutex));
-                connection_abandon_operations(&ct->c[ct_list][i]);
+                connection_abandon_operations(&ct->c[ct_list][i], NULL);
                 pthread_mutex_unlock(&(ct->c[ct_list][i].c_mutex));
             }
         }

@@ -56,7 +56,7 @@ void connection_post_shutdown_cleanup(void);
 /*
  * connection.c
  */
-void connection_abandon_operations(Connection *conn);
+void connection_abandon_operations(Connection *conn, Operation *op2ignore);
 int connection_activity(Connection *conn, int maxthreads);
 void init_op_threads(int32_t threadnumber);
 int connection_new_private(Connection *conn);

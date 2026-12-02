@@ -76,6 +76,7 @@ do_bind(Slapi_PBlock *pb)
     int auto_bind = 0;
     int minssf = 0;
     int minssf_exclude_rootdse = 0;
+    int had_psearch = 0;
 
     slapi_log_err(SLAPI_LOG_TRACE, "do_bind", "=>\n");
 
@@ -238,6 +239,9 @@ do_bind(Slapi_PBlock *pb)
 
     pthread_mutex_lock(&(pb_conn->c_mutex));
 
+    had_psearch = connection_has_psearch(pb_conn);
+    connection_abandon_operations(pb_conn, pb_op);
+
     bind_credentials_clear(pb_conn, PR_FALSE, /* do not lock conn */
                            PR_FALSE /* do not clear external creds. */);
 
@@ -268,6 +272,10 @@ do_bind(Slapi_PBlock *pb)
      */
     pb_conn->c_needpw = 0;
     pthread_mutex_unlock(&(pb_conn->c_mutex));
+
+    if (had_psearch) {
+        ps_wakeup_all();
+    }
 
     log_bind_access(pb, dn ? dn : "empty", method, version, saslmech, NULL);
 

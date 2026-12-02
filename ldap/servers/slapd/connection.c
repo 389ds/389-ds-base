@@ -2947,7 +2947,7 @@ disconnect_server_nomutex_ext(Connection *conn, PRUint64 opconnid, int opid, PRE
         }
 
         conn->c_gettingber = 0;
-        connection_abandon_operations(conn);
+        connection_abandon_operations(conn, NULL);
         /* needed here to ensure simple paged results timeout properly and
          * don't impact subsequent ops */
         pagedresults_reset_timedout_nolock(conn);
@@ -2990,10 +2990,15 @@ disconnect_server_nomutex(Connection *conn, PRUint64 opconnid, int opid, PRError
 }
 
 void
-connection_abandon_operations(Connection *c)
+connection_abandon_operations(Connection *c, Operation *op2ignore)
 {
     Operation *op;
+
+    /* Caller holds c_mutex. */
     for (op = c->c_ops; op != NULL; op = op->o_next) {
+        if (op == op2ignore) {
+            continue;
+        }
         /* abandon the operation only if it is not yet
            completed (i.e., no result has been sent yet to
            the client */
