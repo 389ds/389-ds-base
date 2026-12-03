@@ -36,14 +36,20 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography import x509
 from cryptography.x509.oid import NameOID, ExtensionOID
 from lib389.cli_base import FakeArgs
-from lib389._constants import DN_DM, PW_DM
+from lib389._constants import DEFAULT_SUFFIX, DN_DM, PW_DM
+from lib389.config import Encryption
 from lib389.dseldif import DSEldif
+from lib389._mapped_object import DSLdapObject
+from lib389.idm.account import Anonymous
+from lib389.idm.user import UserAccounts
+from ldap.filter import escape_filter_chars
 from test389.topologies import topology_st as topo
 from lib389.utils import ds_is_older, ensure_str, pem_to_der, rpm_is_older
 from lib389.dyncerts import (
     DynamicCerts, DynamicCert, DYNCERT_SUFFIX,
-    DYCATTR_CN, DYCATTR_CERTDER, DYCATTR_PKEYDER )
-from tempfile import NamedTemporaryFile
+    DYCATTR_CN, DYCATTR_CERTDER, DYCATTR_PKEYDER, DYCATTR_TRUST,
+    DYCATTR_SUBJECT, DYCATTR_ISCA )
+from tempfile import NamedTemporaryFile, mkdtemp
 
 pytestmark = pytest.mark.tier1
 
@@ -59,10 +65,6 @@ tls_enabled = False
 
 def utcdate():
     return datetime.datetime.utcnow()
-
-def fix_crash_issue_7227(inst):
-    """Work around to avoid ns-slapd crash in CERT_VerifyCertificateNow()"""
-    inst.restart()
 
 
 class RSA_Certificate:
@@ -279,7 +281,19 @@ def setup_tls(topo):
     return inst
 
 
-def test_certificate_metadata_extraction(topo, setup_tls):
+@pytest.fixture(scope="function")
+def cert_dir():
+    """Temporary directory for the generated certificate files
+
+    The directory is kept when DEBUGGING is set.
+    """
+    path = mkdtemp(prefix='dyncert_')
+    yield path
+    if not DEBUGGING:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_certificate_metadata_extraction(topo, setup_tls, cert_dir):
     """Test that certificate metadata is correctly extracted and exposed
 
     :id: a1b2c3d4-1111-2222-3333-444444444444
@@ -310,79 +324,73 @@ def test_certificate_metadata_extraction(topo, setup_tls):
         11. Serial number is present and non-empty
     """
     inst = setup_tls
-    dir = '/tmp/dyncert_metadata_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
-    try:
-        # Generate RSA Root CA
-        ca = RSA_Certificate.generateRootCA(
-            "TestMetadataCA",
-            namingAttributes={
-                NameOID.COMMON_NAME: "Test Metadata CA",
-                NameOID.COUNTRY_NAME: "US",
-                NameOID.ORGANIZATION_NAME: "Test Org",
-                NameOID.ORGANIZATIONAL_UNIT_NAME: "Testing Unit"
-            }
-        )
-        ca.save(dir)
+    # Generate RSA Root CA
+    ca = RSA_Certificate.generateRootCA(
+        "TestMetadataCA",
+        namingAttributes={
+            NameOID.COMMON_NAME: "Test Metadata CA",
+            NameOID.COUNTRY_NAME: "US",
+            NameOID.ORGANIZATION_NAME: "Test Org",
+            NameOID.ORGANIZATIONAL_UNIT_NAME: "Testing Unit"
+        }
+    )
+    ca.save(dir)
 
-        # Add certificate using DynamicCerts
-        dyncerts = DynamicCerts(inst)
-        dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
+    # Add certificate using DynamicCerts
+    dyncerts = DynamicCerts(inst)
+    dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
 
-        # Get certificate object
-        cert_obj = dyncerts.get_cert_obj(ca.nickname)
-        assert cert_obj is not None
+    # Get certificate object
+    cert_obj = dyncerts.get_cert_obj(ca.nickname)
+    assert cert_obj is not None
 
-        # Verify subject and issuer
-        subject = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateSubject')
-        issuer = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateIssuer')
-        log.info(f"Subject: {subject}")
-        log.info(f"Issuer: {issuer}")
-        assert "Test Metadata CA".lower() in subject
-        assert subject == issuer  # Self-signed
+    # Verify subject and issuer
+    subject = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateSubject')
+    issuer = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateIssuer')
+    log.info(f"Subject: {subject}")
+    log.info(f"Issuer: {issuer}")
+    assert "Test Metadata CA".lower() in subject
+    assert subject == issuer  # Self-signed
 
-        # Verify CA flags
-        is_ca = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateIsCA')
-        is_root_ca = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateIsRootCA')
-        log.info(f"isCA: {is_ca}")
-        log.info(f"isRootCA: {is_root_ca}")
-        assert is_ca == 'true'
-        assert is_root_ca == 'true'
+    # Verify CA flags
+    is_ca = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateIsCA')
+    is_root_ca = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateIsRootCA')
+    log.info(f"isCA: {is_ca}")
+    log.info(f"isRootCA: {is_root_ca}")
+    assert is_ca == 'true'
+    assert is_root_ca == 'true'
 
-        # Verify key algorithm
-        key_algo = cert_obj.get_attr_val_utf8('dsDynamicCertificateKeyAlgorithm')
-        log.info(f"Key Algorithm: {key_algo}")
-        assert 'RSA' in key_algo.upper()
+    # Verify key algorithm
+    key_algo = cert_obj.get_attr_val_utf8('dsDynamicCertificateKeyAlgorithm')
+    log.info(f"Key Algorithm: {key_algo}")
+    assert 'RSA' in key_algo.upper()
 
-        # Verify trust flags
-        trust_flags = cert_obj.get_attr_val_utf8('dsDynamicCertificateTrustFlags')
-        log.info(f"Trust Flags: {trust_flags}")
-        assert trust_flags is not None
+    # Verify trust flags
+    trust_flags = cert_obj.get_attr_val_utf8('dsDynamicCertificateTrustFlags')
+    log.info(f"Trust Flags: {trust_flags}")
+    assert trust_flags is not None
 
-        # Verify validity dates
-        not_before = cert_obj.get_attr_val_utf8('dsDynamicCertificateNotBefore')
-        not_after = cert_obj.get_attr_val_utf8('dsDynamicCertificateNotAfter')
-        log.info(f"Not Before: {not_before}")
-        log.info(f"Not After: {not_after}")
-        assert not_before is not None
-        assert not_after is not None
+    # Verify validity dates
+    not_before = cert_obj.get_attr_val_utf8('dsDynamicCertificateNotBefore')
+    not_after = cert_obj.get_attr_val_utf8('dsDynamicCertificateNotAfter')
+    log.info(f"Not Before: {not_before}")
+    log.info(f"Not After: {not_after}")
+    assert not_before is not None
+    assert not_after is not None
 
-        # Verify serial number
-        serial = cert_obj.get_attr_val_utf8('dsDynamicCertificateSerialNumber')
-        log.info(f"Serial Number: {serial}")
-        assert serial is not None
-        assert len(serial) > 0
+    # Verify serial number
+    serial = cert_obj.get_attr_val_utf8('dsDynamicCertificateSerialNumber')
+    log.info(f"Serial Number: {serial}")
+    assert serial is not None
+    assert len(serial) > 0
 
-        # Cleanup
-        dyncerts.del_cert(ca.nickname)
-
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    # Cleanup
+    dyncerts.del_cert(ca.nickname)
 
 
-def test_subject_alternative_names(topo, setup_tls):
+def test_subject_alternative_names(topo, setup_tls, cert_dir):
     """Test that Subject Alternative Names are correctly parsed and displayed
 
     :id: b2c3d4e5-2222-3333-4444-555555555555
@@ -403,49 +411,42 @@ def test_subject_alternative_names(topo, setup_tls):
         6. IP addresses are correctly parsed
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_san_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
-    try:
-        ca = RSA_Certificate.generateRootCA("TestSAN_CA")
-        ca.save(dir)
+    ca = RSA_Certificate.generateRootCA("TestSAN_CA")
+    ca.save(dir)
 
-        # Add CA first
-        dyncerts = DynamicCerts(inst)
-        dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
+    # Add CA first
+    dyncerts = DynamicCerts(inst)
+    dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
 
-        # Generate certificate with specific hostname
-        cert = ca.generateCertificate("TestSAN_Cert", hostname="test.example.com")
-        cert.save(dir)
+    # Generate certificate with specific hostname
+    cert = ca.generateCertificate("TestSAN_Cert", hostname="test.example.com")
+    cert.save(dir)
 
-        # Add server certificate with private key
-        dyncerts.add_cert(cert.p12, cert.nickname, pkcs12_password=RSA_Certificate.PKCS12_PASSWORD)
+    # Add server certificate with private key
+    dyncerts.add_cert(cert.p12, cert.nickname, pkcs12_password=RSA_Certificate.PKCS12_PASSWORD)
 
-        # Get certificate object
-        cert_obj = dyncerts.get_cert_obj(cert.nickname)
-        assert cert_obj is not None
+    # Get certificate object
+    cert_obj = dyncerts.get_cert_obj(cert.nickname)
+    assert cert_obj is not None
 
-        # Verify SANs
-        san_values = cert_obj.get_attr_vals_utf8('dsDynamicCertificateSubjectAltName')
-        log.info(f"Subject Alternative Names: {san_values}")
-        assert san_values is not None
+    # Verify SANs
+    san_values = cert_obj.get_attr_vals_utf8('dsDynamicCertificateSubjectAltName')
+    log.info(f"Subject Alternative Names: {san_values}")
+    assert san_values is not None
 
-        # Verify expected SANs are present
-        san_str = ' '.join(san_values)
-        assert 'test.example.com' in san_str or 'localhost' in san_str
-        assert '127.0.0.1' in san_str or '::1' in san_str
+    # Verify expected SANs are present
+    san_str = ' '.join(san_values)
+    assert 'test.example.com' in san_str or 'localhost' in san_str
+    assert '127.0.0.1' in san_str or '::1' in san_str
 
-        # Cleanup
-        dyncerts.del_cert(ca.nickname)
-        dyncerts.del_cert(cert.nickname)
-
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    # Cleanup
+    dyncerts.del_cert(ca.nickname)
+    dyncerts.del_cert(cert.nickname)
 
 
-def test_private_key_detection(topo, setup_tls):
+def test_private_key_detection(topo, setup_tls, cert_dir):
     """Test detection of certificates with and without private keys
 
     :id: c3d4e5f6-3333-4444-5555-666666666666
@@ -466,55 +467,48 @@ def test_private_key_detection(topo, setup_tls):
         6. CA cert not identified as server cert
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_privkey_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
-    try:
-        ca = RSA_Certificate.generateRootCA("TestPrivKey_CA")
-        ca.save(dir)
-        cert = ca.generateCertificate("TestPrivKey_Cert")
-        cert.save(dir)
+    ca = RSA_Certificate.generateRootCA("TestPrivKey_CA")
+    ca.save(dir)
+    cert = ca.generateCertificate("TestPrivKey_Cert")
+    cert.save(dir)
 
-        dyncerts = DynamicCerts(inst)
+    dyncerts = DynamicCerts(inst)
 
-        # Add CA without private key (PEM has no key)
-        dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
+    # Add CA without private key (PEM has no key)
+    dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
 
-        # Verify CA has no private key
-        ca_obj = dyncerts.get_cert_obj(ca.nickname)
-        has_key = ca_obj.get_attr_val_utf8_l('dsDynamicCertificateHasPrivateKey')
-        log.info(f"CA hasPrivateKey: {has_key}")
-        assert has_key == 'false'
+    # Verify CA has no private key
+    ca_obj = dyncerts.get_cert_obj(ca.nickname)
+    has_key = ca_obj.get_attr_val_utf8_l('dsDynamicCertificateHasPrivateKey')
+    log.info(f"CA hasPrivateKey: {has_key}")
+    assert has_key == 'false'
 
-        # Verify it's identified as CA
-        is_ca = ca_obj.get_attr_val_utf8_l('dsDynamicCertificateIsCA')
-        assert is_ca == 'true'
+    # Verify it's identified as CA
+    is_ca = ca_obj.get_attr_val_utf8_l('dsDynamicCertificateIsCA')
+    assert is_ca == 'true'
 
-        # Add server cert with private key (PKCS12 has key)
-        dyncerts.add_cert(cert.p12, cert.nickname, pkcs12_password=RSA_Certificate.PKCS12_PASSWORD)
+    # Add server cert with private key (PKCS12 has key)
+    dyncerts.add_cert(cert.p12, cert.nickname, pkcs12_password=RSA_Certificate.PKCS12_PASSWORD)
 
-        # Verify server cert has private key
-        cert_obj = dyncerts.get_cert_obj(cert.nickname)
-        has_key = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateHasPrivateKey')
-        log.info(f"Server cert hasPrivateKey: {has_key}")
-        assert has_key == 'true'
+    # Verify server cert has private key
+    cert_obj = dyncerts.get_cert_obj(cert.nickname)
+    has_key = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateHasPrivateKey')
+    log.info(f"Server cert hasPrivateKey: {has_key}")
+    assert has_key == 'true'
 
-        # Check if isServerCert attribute exists
-        is_server = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateIsServerCert')
-        if is_server:
-            log.info(f"isServerCert: {is_server}")
+    # Check if isServerCert attribute exists
+    is_server = cert_obj.get_attr_val_utf8_l('dsDynamicCertificateIsServerCert')
+    if is_server:
+        log.info(f"isServerCert: {is_server}")
 
-        # Cleanup
-        dyncerts.del_cert(ca.nickname)
-        dyncerts.del_cert(cert.nickname)
-
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    # Cleanup
+    dyncerts.del_cert(ca.nickname)
+    dyncerts.del_cert(cert.nickname)
 
 
-def test_trust_flags_modification(topo, setup_tls):
+def test_trust_flags_modification(topo, setup_tls, cert_dir):
     """Test modification of certificate trust flags
 
     :id: d4e5f6a7-4444-5555-6666-777777777777
@@ -535,41 +529,34 @@ def test_trust_flags_modification(topo, setup_tls):
         6. Trust flags match updated value
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_trust_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
-    try:
-        ca = RSA_Certificate.generateRootCA("TestTrust_CA")
-        ca.save(dir)
+    ca = RSA_Certificate.generateRootCA("TestTrust_CA")
+    ca.save(dir)
 
-        dyncerts = DynamicCerts(inst)
-        dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
+    dyncerts = DynamicCerts(inst)
+    dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
 
-        # Read initial trust flags
-        ca_obj = dyncerts.get_cert_obj(ca.nickname)
-        initial_trust = ca_obj.get_attr_val_utf8('dsDynamicCertificateTrustFlags')
-        log.info(f"Initial trust flags: {initial_trust}")
+    # Read initial trust flags
+    ca_obj = dyncerts.get_cert_obj(ca.nickname)
+    initial_trust = ca_obj.get_attr_val_utf8('dsDynamicCertificateTrustFlags')
+    log.info(f"Initial trust flags: {initial_trust}")
 
-        # Modify trust flags
-        new_trust = "CT,C,C"
-        dyncerts.edit_cert_trust(ca.nickname, new_trust)
+    # Modify trust flags
+    new_trust = "CT,C,C"
+    dyncerts.edit_cert_trust(ca.nickname, new_trust)
 
-        # Verify modification
-        ca_obj = dyncerts.get_cert_obj(ca.nickname)
-        updated_trust = ca_obj.get_attr_val_utf8('dsDynamicCertificateTrustFlags')
-        log.info(f"Updated trust flags: {updated_trust}")
-        assert new_trust in updated_trust or updated_trust in new_trust
+    # Verify modification
+    ca_obj = dyncerts.get_cert_obj(ca.nickname)
+    updated_trust = ca_obj.get_attr_val_utf8('dsDynamicCertificateTrustFlags')
+    log.info(f"Updated trust flags: {updated_trust}")
+    assert new_trust in updated_trust or updated_trust in new_trust
 
-        # Cleanup
-        dyncerts.del_cert(ca.nickname)
-
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    # Cleanup
+    dyncerts.del_cert(ca.nickname)
 
 
-def test_certificate_replace_operation(topo, setup_tls):
+def test_certificate_replace_operation(topo, setup_tls, cert_dir):
     """Test replacing existing certificate using add_cert operation
 
     :id: e5f6a7b8-5555-6666-7777-888888888888
@@ -590,47 +577,40 @@ def test_certificate_replace_operation(topo, setup_tls):
         6. Serial number is different
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_replace_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
-    try:
-        ca = RSA_Certificate.generateRootCA("TestReplace_CA")
-        ca.save(dir)
+    ca = RSA_Certificate.generateRootCA("TestReplace_CA")
+    ca.save(dir)
 
-        dyncerts = DynamicCerts(inst)
+    dyncerts = DynamicCerts(inst)
 
-        # Add initial certificate
-        dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
+    # Add initial certificate
+    dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
 
-        # Get initial serial number
-        ca_obj = dyncerts.get_cert_obj(ca.nickname)
-        serial1 = ca_obj.get_attr_val_utf8('dsDynamicCertificateSerialNumber')
-        log.info(f"Initial serial: {serial1}")
+    # Get initial serial number
+    ca_obj = dyncerts.get_cert_obj(ca.nickname)
+    serial1 = ca_obj.get_attr_val_utf8('dsDynamicCertificateSerialNumber')
+    log.info(f"Initial serial: {serial1}")
 
-        # Generate new certificate with same nickname
-        ca2 = RSA_Certificate.generateRootCA("TestReplace_CA")  # Same nickname, different cert
-        os.makedirs(dir + '/replacement', 0o700, exist_ok=True)
-        ca2.save(dir + '/replacement')
+    # Generate new certificate with same nickname
+    ca2 = RSA_Certificate.generateRootCA("TestReplace_CA")  # Same nickname, different cert
+    os.makedirs(dir + '/replacement', 0o700, exist_ok=True)
+    ca2.save(dir + '/replacement')
 
-        # Replace certificate (add_cert detects existing and updates)
-        dyncerts.add_cert(ca2.pem, ca2.nickname, ca=True)
+    # Replace certificate (add_cert detects existing and updates)
+    dyncerts.add_cert(ca2.pem, ca2.nickname, ca=True)
 
-        # Verify replacement
-        ca_obj = dyncerts.get_cert_obj(ca.nickname)
-        serial2 = ca_obj.get_attr_val_utf8('dsDynamicCertificateSerialNumber')
-        log.info(f"New serial: {serial2}")
-        assert serial1 != serial2
+    # Verify replacement
+    ca_obj = dyncerts.get_cert_obj(ca.nickname)
+    serial2 = ca_obj.get_attr_val_utf8('dsDynamicCertificateSerialNumber')
+    log.info(f"New serial: {serial2}")
+    assert serial1 != serial2
 
-        # Cleanup
-        dyncerts.del_cert(ca.nickname)
-
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    # Cleanup
+    dyncerts.del_cert(ca.nickname)
 
 
-def test_search_with_filters(topo, setup_tls):
+def test_search_with_filters(topo, setup_tls, cert_dir):
     """Test searching certificates with LDAP filters using DynamicCerts.list()
 
     :id: f6a7b8c9-6666-7777-8888-999999999999
@@ -649,56 +629,49 @@ def test_search_with_filters(topo, setup_tls):
         5. get_cert_details returns detailed info
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_filter_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
-    try:
-        dyncerts = DynamicCerts(inst)
+    dyncerts = DynamicCerts(inst)
 
-        # Add CA certificate
-        ca = RSA_Certificate.generateRootCA("TestFilter_CA")
-        ca.save(dir)
-        dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
+    # Add CA certificate
+    ca = RSA_Certificate.generateRootCA("TestFilter_CA")
+    ca.save(dir)
+    dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
 
-        # Add server certificate with private key
-        cert = ca.generateCertificate("TestFilter_Cert")
-        cert.save(dir)
-        dyncerts.add_cert(cert.p12, cert.nickname, pkcs12_password=RSA_Certificate.PKCS12_PASSWORD)
+    # Add server certificate with private key
+    cert = ca.generateCertificate("TestFilter_Cert")
+    cert.save(dir)
+    dyncerts.add_cert(cert.p12, cert.nickname, pkcs12_password=RSA_Certificate.PKCS12_PASSWORD)
 
-        # List all certificate objects
-        all_certs = dyncerts.list()
-        log.info(f"Total certificate objects found: {len(all_certs)}")
-        assert len(all_certs) >= 2
+    # List all certificate objects
+    all_certs = dyncerts.list()
+    log.info(f"Total certificate objects found: {len(all_certs)}")
+    assert len(all_certs) >= 2
 
-        # List CA certificates only
-        ca_certs = dyncerts.list_ca_certs()
-        log.info(f"CA certificates found: {len(ca_certs)}")
-        assert len(ca_certs) >= 1
-        assert any(c['cn'] == ca.nickname for c in ca_certs)
+    # List CA certificates only
+    ca_certs = dyncerts.list_ca_certs()
+    log.info(f"CA certificates found: {len(ca_certs)}")
+    assert len(ca_certs) >= 1
+    assert any(c['cn'] == ca.nickname for c in ca_certs)
 
-        # List server certificates only
-        server_certs = dyncerts.list_certs()
-        log.info(f"Server certificates found: {len(server_certs)}")
-        assert len(server_certs) >= 1
-        assert any(c['cn'] == cert.nickname for c in server_certs)
+    # List server certificates only
+    server_certs = dyncerts.list_certs()
+    log.info(f"Server certificates found: {len(server_certs)}")
+    assert len(server_certs) >= 1
+    assert any(c['cn'] == cert.nickname for c in server_certs)
 
-        # Get specific certificate details
-        ca_details = dyncerts.get_cert_details(ca.nickname)
-        assert ca_details is not None
-        assert ca_details['cn'] == ca.nickname
-        log.info(f"CA details: {ca_details}")
+    # Get specific certificate details
+    ca_details = dyncerts.get_cert_details(ca.nickname)
+    assert ca_details is not None
+    assert ca_details['cn'] == ca.nickname
+    log.info(f"CA details: {ca_details}")
 
-        # Cleanup
-        dyncerts.del_cert(ca.nickname)
-        dyncerts.del_cert(cert.nickname)
-
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    # Cleanup
+    dyncerts.del_cert(ca.nickname)
+    dyncerts.del_cert(cert.nickname)
 
 
-def test_batch_certificate_operations(topo, setup_tls):
+def test_batch_certificate_operations(topo, setup_tls, cert_dir):
     """Test adding and managing multiple certificates
 
     :id: a7b8c9d0-7777-8888-9999-000000000000
@@ -719,53 +692,46 @@ def test_batch_certificate_operations(topo, setup_tls):
         6. No certificates remain
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_batch_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
     cert_list = []
-    try:
-        dyncerts = DynamicCerts(inst)
+    dyncerts = DynamicCerts(inst)
 
-        # Generate and add multiple certificates
-        for i in range(5):
-            ca = RSA_Certificate.generateRootCA(f"TestBatch_CA_{i}")
-            ca.save(dir)
-            cert_list.append(ca)
+    # Generate and add multiple certificates
+    for i in range(5):
+        ca = RSA_Certificate.generateRootCA(f"TestBatch_CA_{i}")
+        ca.save(dir)
+        cert_list.append(ca)
 
-            dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
-            log.info(f"Added certificate {i+1}/5: {ca.nickname}")
+        dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
+        log.info(f"Added certificate {i+1}/5: {ca.nickname}")
 
-        # List all CA certificates
-        ca_certs = dyncerts.list_ca_certs()
-        batch_certs = [c for c in ca_certs if c['cn'].startswith('TestBatch_CA_')]
-        log.info(f"Found {len(batch_certs)} batch certificates")
-        assert len(batch_certs) == 5
+    # List all CA certificates
+    ca_certs = dyncerts.list_ca_certs()
+    batch_certs = [c for c in ca_certs if c['cn'].startswith('TestBatch_CA_')]
+    log.info(f"Found {len(batch_certs)} batch certificates")
+    assert len(batch_certs) == 5
 
-        # Verify each certificate
-        for ca in cert_list:
-            cert_obj = dyncerts.get_cert_obj(ca.nickname)
-            assert cert_obj is not None
-            subject = cert_obj.get_attr_val_utf8('dsDynamicCertificateSubject')
-            assert subject is not None
-            log.info(f"Verified certificate: {ca.nickname}")
+    # Verify each certificate
+    for ca in cert_list:
+        cert_obj = dyncerts.get_cert_obj(ca.nickname)
+        assert cert_obj is not None
+        subject = cert_obj.get_attr_val_utf8('dsDynamicCertificateSubject')
+        assert subject is not None
+        log.info(f"Verified certificate: {ca.nickname}")
 
-        # Delete all certificates
-        for ca in cert_list:
-            dyncerts.del_cert(ca.nickname)
-            log.info(f"Deleted certificate: {ca.nickname}")
+    # Delete all certificates
+    for ca in cert_list:
+        dyncerts.del_cert(ca.nickname)
+        log.info(f"Deleted certificate: {ca.nickname}")
 
-        # Verify deletions
-        ca_certs_after = dyncerts.list_ca_certs()
-        batch_certs_after = [c for c in ca_certs_after if c['cn'].startswith('TestBatch_CA_')]
-        assert len(batch_certs_after) == 0
-
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    # Verify deletions
+    ca_certs_after = dyncerts.list_ca_certs()
+    batch_certs_after = [c for c in ca_certs_after if c['cn'].startswith('TestBatch_CA_')]
+    assert len(batch_certs_after) == 0
 
 
-def test_invalid_certificate_handling(topo, setup_tls):
+def test_invalid_certificate_handling(topo, setup_tls, cert_dir):
     """Test error handling for invalid certificate data
 
     :id: b8c9d0e1-8888-9999-0000-111111111111
@@ -782,46 +748,39 @@ def test_invalid_certificate_handling(topo, setup_tls):
         4. All errors are appropriate exceptions
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_invalid_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
+
+    dyncerts = DynamicCerts(inst)
+
+    # Test 1: Non-existent file
+    try:
+        dyncerts.add_cert('/nonexistent/file.pem', 'TestInvalid')
+        assert False, "Should have failed with non-existent file"
+    except ValueError as e:
+        log.info(f"Expected error for non-existent file: {e}")
+
+    # Test 2: Empty nickname
+    ca = RSA_Certificate.generateRootCA("TestInvalid_CA")
+    ca.save(dir)
 
     try:
-        dyncerts = DynamicCerts(inst)
+        dyncerts.add_cert(ca.pem, '', ca=True)
+        assert False, "Should have failed with empty nickname"
+    except ValueError as e:
+        log.info(f"Expected error for empty nickname: {e}")
 
-        # Test 1: Non-existent file
-        try:
-            dyncerts.add_cert('/nonexistent/file.pem', 'TestInvalid')
-            assert False, "Should have failed with non-existent file"
-        except ValueError as e:
-            log.info(f"Expected error for non-existent file: {e}")
+    # Test 3: Non-CA cert marked as CA
+    cert = ca.generateCertificate("TestInvalid_Cert")
+    cert.save(dir)
 
-        # Test 2: Empty nickname
-        ca = RSA_Certificate.generateRootCA("TestInvalid_CA")
-        ca.save(dir)
-
-        try:
-            dyncerts.add_cert(ca.pem, '', ca=True)
-            assert False, "Should have failed with empty nickname"
-        except ValueError as e:
-            log.info(f"Expected error for empty nickname: {e}")
-
-        # Test 3: Non-CA cert marked as CA
-        cert = ca.generateCertificate("TestInvalid_Cert")
-        cert.save(dir)
-
-        try:
-            dyncerts.add_cert(cert.pem, cert.nickname, ca=True)
-            assert False, "Should have failed with non-CA cert"
-        except ValueError as e:
-            log.info(f"Expected error for non-CA cert: {e}")
-
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    try:
+        dyncerts.add_cert(cert.pem, cert.nickname, ca=True)
+        assert False, "Should have failed with non-CA cert"
+    except ValueError as e:
+        log.info(f"Expected error for non-CA cert: {e}")
 
 
-def test_dynamic_cert_rejects_mismatched_dn_and_cn(topo, setup_tls):
+def test_dynamic_cert_rejects_mismatched_dn_and_cn(topo, setup_tls, cert_dir):
     """Test DynamicCerts.create rejects cn that does not match the target DN
 
     :id: 0f1e2d3c-4444-5555-6666-777777777777
@@ -838,33 +797,27 @@ def test_dynamic_cert_rejects_mismatched_dn_and_cn(topo, setup_tls):
         4. Server returns LDAP naming violation
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_mismatch_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
-    try:
-        dyncerts = DynamicCerts(inst)
-        ca = RSA_Certificate.generateRootCA("TestMismatch_CA")
-        ca.save(dir)
+    dyncerts = DynamicCerts(inst)
+    ca = RSA_Certificate.generateRootCA("TestMismatch_CA")
+    ca.save(dir)
 
-        with open(ca.pem, 'rb') as f:
-            cert_der = pem_to_der(f.read())
+    with open(ca.pem, 'rb') as f:
+        cert_der = pem_to_der(f.read())
 
-        # The trailing space is insignificant for LDAP naming equality, so the
-        # generic RDN check accepts it, but dyncerts must reject the mismatch.
-        properties = {
-            DYCATTR_CN: 'TestMismatch_A ',
-            DYCATTR_CERTDER: cert_der,
-        }
+    # The trailing space is insignificant for LDAP naming equality, so the
+    # generic RDN check accepts it, but dyncerts must reject the mismatch.
+    properties = {
+        DYCATTR_CN: 'TestMismatch_A ',
+        DYCATTR_CERTDER: cert_der,
+    }
 
-        with pytest.raises(ldap.NAMING_VIOLATION):
-            dyncerts.create(rdn=f"{DYCATTR_CN}=TestMismatch_A", properties=properties)
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    with pytest.raises(ldap.NAMING_VIOLATION):
+        dyncerts.create(rdn=f"{DYCATTR_CN}=TestMismatch_A", properties=properties)
 
 
-def test_dynamic_cert_allows_case_insensitive_dn_and_cn_match(topo, setup_tls):
+def test_dynamic_cert_allows_case_insensitive_dn_and_cn_match(topo, setup_tls, cert_dir):
     """Test direct add accepts cn that matches the target DN case-insensitively
 
     :id: 1a2b3c4d-5555-6666-7777-888888888888
@@ -881,34 +834,28 @@ def test_dynamic_cert_allows_case_insensitive_dn_and_cn_match(topo, setup_tls):
         4. The created object is retrievable and can be deleted
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_casefold_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
-    try:
-        dyncerts = DynamicCerts(inst)
-        ca = RSA_Certificate.generateRootCA("TestCaseFold_CA")
-        ca.save(dir)
+    dyncerts = DynamicCerts(inst)
+    ca = RSA_Certificate.generateRootCA("TestCaseFold_CA")
+    ca.save(dir)
 
-        with open(ca.pem, 'rb') as f:
-            cert_der = pem_to_der(f.read())
+    with open(ca.pem, 'rb') as f:
+        cert_der = pem_to_der(f.read())
 
-        nickname = 'testcasefold_a'
-        properties = {
-            DYCATTR_CN: nickname,
-            DYCATTR_CERTDER: cert_der,
-        }
+    nickname = 'testcasefold_a'
+    properties = {
+        DYCATTR_CN: nickname,
+        DYCATTR_CERTDER: cert_der,
+    }
 
-        cert_obj = dyncerts.create(rdn=f"{DYCATTR_CN}=TestCaseFold_A", properties=properties)
-        assert cert_obj is not None
-        assert dyncerts.get_cert_obj(nickname) is not None
-        dyncerts.del_cert(nickname)
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    cert_obj = dyncerts.create(rdn=f"{DYCATTR_CN}=TestCaseFold_A", properties=properties)
+    assert cert_obj is not None
+    assert dyncerts.get_cert_obj(nickname) is not None
+    dyncerts.del_cert(nickname)
 
 
-def test_certificate_verification_status(topo, setup_tls):
+def test_certificate_verification_status(topo, setup_tls, cert_dir):
     """Test certificate verification status attribute
 
     :id: c9d0e1f2-9999-0000-1111-222222222222
@@ -927,48 +874,41 @@ def test_certificate_verification_status(topo, setup_tls):
         5. Server cert status reflects chain validation
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_verify_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
-    try:
-        dyncerts = DynamicCerts(inst)
+    dyncerts = DynamicCerts(inst)
 
-        ca = RSA_Certificate.generateRootCA("TestVerify_CA")
-        ca.save(dir)
-        dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
+    ca = RSA_Certificate.generateRootCA("TestVerify_CA")
+    ca.save(dir)
+    dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
 
-        # Check CA verification status
-        ca_obj = dyncerts.get_cert_obj(ca.nickname)
-        verify_status = ca_obj.get_attr_val_utf8('dsDynamicCertificateVerificationStatus')
-        if verify_status:
-            log.info(f"CA verification status: {verify_status}")
-        else:
-            log.info("Verification status attribute not present for CA")
+    # Check CA verification status
+    ca_obj = dyncerts.get_cert_obj(ca.nickname)
+    verify_status = ca_obj.get_attr_val_utf8('dsDynamicCertificateVerificationStatus')
+    if verify_status:
+        log.info(f"CA verification status: {verify_status}")
+    else:
+        log.info("Verification status attribute not present for CA")
 
-        # Add server certificate
-        cert = ca.generateCertificate("TestVerify_Cert")
-        cert.save(dir)
-        dyncerts.add_cert(cert.p12, cert.nickname, pkcs12_password=RSA_Certificate.PKCS12_PASSWORD)
+    # Add server certificate
+    cert = ca.generateCertificate("TestVerify_Cert")
+    cert.save(dir)
+    dyncerts.add_cert(cert.p12, cert.nickname, pkcs12_password=RSA_Certificate.PKCS12_PASSWORD)
 
-        # Check server cert verification status
-        cert_obj = dyncerts.get_cert_obj(cert.nickname)
-        verify_status = cert_obj.get_attr_val_utf8('dsDynamicCertificateVerificationStatus')
-        if verify_status:
-            log.info(f"Server cert verification status: {verify_status}")
-        else:
-            log.info("Verification status attribute not present for server cert")
+    # Check server cert verification status
+    cert_obj = dyncerts.get_cert_obj(cert.nickname)
+    verify_status = cert_obj.get_attr_val_utf8('dsDynamicCertificateVerificationStatus')
+    if verify_status:
+        log.info(f"Server cert verification status: {verify_status}")
+    else:
+        log.info("Verification status attribute not present for server cert")
 
-        # Cleanup
-        dyncerts.del_cert(ca.nickname)
-        dyncerts.del_cert(cert.nickname)
-
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    # Cleanup
+    dyncerts.del_cert(ca.nickname)
+    dyncerts.del_cert(cert.nickname)
 
 
-def test_expired_certificate_handling(topo, setup_tls):
+def test_expired_certificate_handling(topo, setup_tls, cert_dir):
     """Test handling of expired certificates
 
     :id: d0e1f2a3-0000-1111-2222-333333333333
@@ -989,75 +929,68 @@ def test_expired_certificate_handling(topo, setup_tls):
         6. Verification status may indicate invalid/expired
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_expired_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
+    # Create a certificate that's already expired
+    ca = RSA_Certificate()
+    ca.nickname = "TestExpired_CA"
+    ca.isCA = True
+    ca.isRoot = True
+    ca.fixNamingAttributes()
+    ca.subject = x509.Name([x509.NameAttribute(k, v) for k, v in ca.namingAttrs.items()])
+    ca.issuer = ca.subject
+    ca.trust = 'CT,,'
+
+    # Generate with dates in the past
+    past_date = utcdate() - datetime.timedelta(days=365)
+    expired_date = utcdate() - datetime.timedelta(days=1)
+
+    ca.pkey = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=2048,
+        backend=default_backend()
+    )
+    ca.cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca.subject)
+        .issuer_name(ca.issuer)
+        .public_key(ca.pkey.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(past_date)
+        .not_valid_after(expired_date)
+        .add_extension(
+            x509.BasicConstraints(ca=True, path_length=0),
+            critical=True,
+        )
+        .sign(ca.pkey, hashes.SHA256(), default_backend())
+    )
+    ca.save(dir)
+
+    # Add expired certificate (may need force flag)
+    dyncerts = DynamicCerts(inst)
     try:
-        # Create a certificate that's already expired
-        ca = RSA_Certificate()
-        ca.nickname = "TestExpired_CA"
-        ca.isCA = True
-        ca.isRoot = True
-        ca.fixNamingAttributes()
-        ca.subject = x509.Name([x509.NameAttribute(k, v) for k, v in ca.namingAttrs.items()])
-        ca.issuer = ca.subject
-        ca.trust = 'CT,,'
+        dyncerts.add_cert(ca.pem, ca.nickname, ca=True, force=True)
+    except Exception as e:
+        log.info(f"Adding expired cert raised: {e}")
+        return  # Expected - server may reject expired certs
 
-        # Generate with dates in the past
-        past_date = utcdate() - datetime.timedelta(days=365)
-        expired_date = utcdate() - datetime.timedelta(days=1)
+    # Verify certificate metadata shows expiration
+    ca_obj = dyncerts.get_cert_obj(ca.nickname)
+    if ca_obj:
+        not_before = ca_obj.get_attr_val_utf8('dsDynamicCertificateNotBefore')
+        not_after = ca_obj.get_attr_val_utf8('dsDynamicCertificateNotAfter')
+        log.info(f"Expired cert - Not Before: {not_before}")
+        log.info(f"Expired cert - Not After: {not_after}")
 
-        ca.pkey = rsa.generate_private_key(
-            public_exponent=65537,
-            key_size=2048,
-            backend=default_backend()
-        )
-        ca.cert = (
-            x509.CertificateBuilder()
-            .subject_name(ca.subject)
-            .issuer_name(ca.issuer)
-            .public_key(ca.pkey.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(past_date)
-            .not_valid_after(expired_date)
-            .add_extension(
-                x509.BasicConstraints(ca=True, path_length=0),
-                critical=True,
-            )
-            .sign(ca.pkey, hashes.SHA256(), default_backend())
-        )
-        ca.save(dir)
+        verify_status = ca_obj.get_attr_val_utf8('dsDynamicCertificateVerificationStatus')
+        if verify_status:
+            log.info(f"Verification status (should indicate expired): {verify_status}")
 
-        # Add expired certificate (may need force flag)
-        dyncerts = DynamicCerts(inst)
-        try:
-            dyncerts.add_cert(ca.pem, ca.nickname, ca=True, force=True)
-        except Exception as e:
-            log.info(f"Adding expired cert raised: {e}")
-            return  # Expected - server may reject expired certs
-
-        # Verify certificate metadata shows expiration
-        ca_obj = dyncerts.get_cert_obj(ca.nickname)
-        if ca_obj:
-            not_before = ca_obj.get_attr_val_utf8('dsDynamicCertificateNotBefore')
-            not_after = ca_obj.get_attr_val_utf8('dsDynamicCertificateNotAfter')
-            log.info(f"Expired cert - Not Before: {not_before}")
-            log.info(f"Expired cert - Not After: {not_after}")
-
-            verify_status = ca_obj.get_attr_val_utf8('dsDynamicCertificateVerificationStatus')
-            if verify_status:
-                log.info(f"Verification status (should indicate expired): {verify_status}")
-
-            # Cleanup
-            dyncerts.del_cert(ca.nickname)
-
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+        # Cleanup
+        dyncerts.del_cert(ca.nickname)
 
 
-def test_list_and_get_operations(topo, setup_tls):
+def test_list_and_get_operations(topo, setup_tls, cert_dir):
     """Test listing and retrieval operations
 
     :id: e1f2a3b4-1111-2222-3333-444444444444
@@ -1078,64 +1011,57 @@ def test_list_and_get_operations(topo, setup_tls):
         6. get_cert_details() returns formatted dictionary
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    dir = '/tmp/dyncert_list_test'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
-    try:
-        dyncerts = DynamicCerts(inst)
+    dyncerts = DynamicCerts(inst)
 
-        # Add certificates
-        ca = RSA_Certificate.generateRootCA("TestList_CA")
-        ca.save(dir)
-        dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
+    # Add certificates
+    ca = RSA_Certificate.generateRootCA("TestList_CA")
+    ca.save(dir)
+    dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
 
-        cert = ca.generateCertificate("TestList_Cert")
-        cert.save(dir)
-        dyncerts.add_cert(cert.p12, cert.nickname, pkcs12_password=RSA_Certificate.PKCS12_PASSWORD)
+    cert = ca.generateCertificate("TestList_Cert")
+    cert.save(dir)
+    dyncerts.add_cert(cert.p12, cert.nickname, pkcs12_password=RSA_Certificate.PKCS12_PASSWORD)
 
-        # Test list() - returns DynamicCert objects
-        all_objs = dyncerts.list()
-        log.info(f"list() returned {len(all_objs)} objects")
-        assert any(isinstance(obj, DynamicCert) and obj.get_attr_val_utf8('cn') == ca.nickname
-                   for obj in all_objs if obj._dn != DYNCERT_SUFFIX)
+    # Test list() - returns DynamicCert objects
+    all_objs = dyncerts.list()
+    log.info(f"list() returned {len(all_objs)} objects")
+    assert any(isinstance(obj, DynamicCert) and obj.get_attr_val_utf8('cn') == ca.nickname
+               for obj in all_objs if obj._dn != DYNCERT_SUFFIX)
 
-        # Test list_ca_certs() - returns list of dicts
-        ca_list = dyncerts.list_ca_certs()
-        log.info(f"list_ca_certs() returned {len(ca_list)} CAs")
-        assert any(c['cn'] == ca.nickname for c in ca_list)
-        ca_entry = next(c for c in ca_list if c['cn'] == ca.nickname)
-        assert 'subject' in ca_entry
-        assert 'issuer' in ca_entry
-        assert 'expires' in ca_entry
-        assert 'trust_flags' in ca_entry
+    # Test list_ca_certs() - returns list of dicts
+    ca_list = dyncerts.list_ca_certs()
+    log.info(f"list_ca_certs() returned {len(ca_list)} CAs")
+    assert any(c['cn'] == ca.nickname for c in ca_list)
+    ca_entry = next(c for c in ca_list if c['cn'] == ca.nickname)
+    assert 'subject' in ca_entry
+    assert 'issuer' in ca_entry
+    assert 'expires' in ca_entry
+    assert 'trust_flags' in ca_entry
 
-        # Test list_certs() - returns list of dicts
-        cert_list = dyncerts.list_certs()
-        log.info(f"list_certs() returned {len(cert_list)} server certs")
-        assert any(c['cn'] == cert.nickname for c in cert_list)
+    # Test list_certs() - returns list of dicts
+    cert_list = dyncerts.list_certs()
+    log.info(f"list_certs() returned {len(cert_list)} server certs")
+    assert any(c['cn'] == cert.nickname for c in cert_list)
 
-        # Test get_cert_obj() - returns DynamicCert object
-        ca_obj = dyncerts.get_cert_obj(ca.nickname)
-        assert isinstance(ca_obj, DynamicCert)
-        assert ca_obj.get_attr_val_utf8('cn') == ca.nickname
+    # Test get_cert_obj() - returns DynamicCert object
+    ca_obj = dyncerts.get_cert_obj(ca.nickname)
+    assert isinstance(ca_obj, DynamicCert)
+    assert ca_obj.get_attr_val_utf8('cn') == ca.nickname
 
-        # Test get_cert_details() - returns formatted dict
-        ca_details = dyncerts.get_cert_details(ca.nickname)
-        assert ca_details['cn'] == ca.nickname
-        assert 'subject' in ca_details
-        assert 'issuer' in ca_details
-        assert 'expires' in ca_details
-        assert 'trust_flags' in ca_details
-        log.info(f"get_cert_details() returned: {ca_details}")
+    # Test get_cert_details() - returns formatted dict
+    ca_details = dyncerts.get_cert_details(ca.nickname)
+    assert ca_details['cn'] == ca.nickname
+    assert 'subject' in ca_details
+    assert 'issuer' in ca_details
+    assert 'expires' in ca_details
+    assert 'trust_flags' in ca_details
+    log.info(f"get_cert_details() returned: {ca_details}")
 
-        # Cleanup
-        dyncerts.del_cert(ca.nickname)
-        dyncerts.del_cert(cert.nickname)
-
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+    # Cleanup
+    dyncerts.del_cert(ca.nickname)
+    dyncerts.del_cert(cert.nickname)
 
 
 def pem_file_to_der(pem_file_path):
@@ -1151,7 +1077,7 @@ def pem_file_to_der(pem_file_path):
 @pytest.mark.skipif(rpm_is_older("openssl", "3.5"), reason="OpenSSL too old to support PQC")
 @pytest.mark.skipif(rpm_is_older("nss", "3.119.1"), reason="NSS too old to support PQC")
 @pytest.mark.parametrize("with_private_key", [False, pytest.param(True, marks=pytest.mark.xfail(reason='cryptography module does not support ML-DSA keys')),])
-def test_mldsa_dynamic_certificates(topo, setup_tls, with_private_key):
+def test_mldsa_dynamic_certificates(topo, setup_tls, cert_dir, with_private_key):
     """Test ML-DSA (post-quantum) certificates with Dynamic Certificates feature
 
     :id: f2a3b4c5-2222-3333-4444-555555555555
@@ -1180,10 +1106,7 @@ def test_mldsa_dynamic_certificates(topo, setup_tls, with_private_key):
         10. Certificates appear in list operations
     """
     inst = setup_tls
-    fix_crash_issue_7227(inst)
-    key_suffix = 'with_key' if with_private_key else 'without_key'
-    dir = f'/tmp/dyncert_mldsa_test_{key_suffix}'
-    os.makedirs(dir, 0o700, exist_ok=True)
+    dir = cert_dir
 
     ca_config = """
 [ req ]
@@ -1522,9 +1445,436 @@ extendedKeyUsage = clientAuth, serverAuth
     except Exception as e:
         log.error(f"Test failed with exception: {e}")
         raise
-    finally:
-        if not DEBUGGING:
-            shutil.rmtree(dir, ignore_errors=True)
+
+
+def test_add_delete_certificate_loop(topo, setup_tls, cert_dir):
+    """Test adding and deleting the same certificate repeatedly
+
+    :id: a3b4c5d6-3333-4444-5555-666666666666
+    :setup: Standalone Instance with TLS enabled
+    :steps:
+        1. Generate a CA certificate
+        2. Loop 10 times: add the certificate then delete it
+        3. Verify the certificate is absent after each deletion
+        4. Verify the certificate is present after each addition
+    :expectedresults:
+        1. Certificate generated successfully
+        2. All add/delete cycles succeed without error
+        3. Certificate is not found after each deletion
+        4. Certificate is found after each addition
+    """
+    inst = setup_tls
+    dir = cert_dir
+
+    dyncerts = DynamicCerts(inst)
+    ca = RSA_Certificate.generateRootCA("TestLoop_CA")
+    ca.save(dir)
+
+    for i in range(10):
+        log.info(f"Add/delete cycle {i+1}/10")
+        dyncerts.add_cert(ca.pem, ca.nickname, ca=True)
+        cert_obj = dyncerts.get_cert_obj(ca.nickname)
+        assert cert_obj is not None, f"Certificate not found after add (cycle {i+1})"
+
+        dyncerts.del_cert(ca.nickname)
+        assert dyncerts.get_cert_obj(ca.nickname) is None, \
+            f"Certificate still found after delete (cycle {i+1})"
+
+
+class DynCertsEnv:
+    """Common environment of the dynamic certificates ACL tests:
+    a CA certificate (whose files are stored in dirname) added by
+    Directory Manager.
+    cleanup() restores the aci of cn=encryption,cn=config, removes the
+    test certificates and users, and closes the connections.
+    """
+
+    def __init__(self, inst, dirname, nick):
+        self.dir = dirname
+        self.inst = inst
+        self.dyncerts = DynamicCerts(inst)
+        self.encryption = Encryption(inst)
+        self.orig_aci = self.get_aci()
+        self.nicks = [nick]
+        self.users = []
+        self.conns = []
+        self.existing_ca = RSA_Certificate.generateRootCA(nick)
+        self.existing_ca.save(self.dir)
+
+        log.info("Add a CA certificate as Directory Manager")
+        self.dyncerts.add_cert(self.existing_ca.pem, nick, ca=True)
+        existing_cert = self.dyncerts.get_cert_obj(nick)
+        assert existing_cert is not None
+        self.orig_trust = existing_cert.get_attr_val_utf8(DYCATTR_TRUST)
+        self.existing_dn = existing_cert.dn
+        self.subject = existing_cert.get_attr_val_utf8(DYCATTR_SUBJECT)
+        assert self.subject
+
+    def get_aci(self):
+        return sorted(self.encryption.get_attr_vals_bytes('aci'))
+
+    def restore_aci(self):
+        if self.get_aci() != self.orig_aci:
+            if self.orig_aci:
+                self.encryption.replace('aci', self.orig_aci)
+            else:
+                self.encryption.remove_all('aci')
+
+    def add_user(self, uid, password):
+        user = UserAccounts(self.inst, DEFAULT_SUFFIX).create_test_user(uid=uid)
+        self.users.append(user)
+        user.set('userPassword', password)
+        return user
+
+    def bind(self, account, *args):
+        """Open a connection bound as account (closed by cleanup)"""
+        conn = account.bind(*args)
+        self.conns.append(conn)
+        return conn
+
+    def cleanup(self):
+        for conn in self.conns:
+            # The connection may already be closed (or the server restarted)
+            with suppress(Exception):
+                conn.close()
+        # Restore the original state even if an operation succeeded
+        self.restore_aci()
+        for nick in self.nicks:
+            if self.dyncerts.get_cert_obj(nick) is not None:
+                self.dyncerts.del_cert(nick)
+        for user in self.users:
+            with suppress(ldap.NO_SUCH_OBJECT):
+                user.delete()
+
+
+class AnonDynCertsEnv(DynCertsEnv):
+    """DynCertsEnv with an anonymous connection and a second CA certificate
+    (not added) used by the anonymous tests
+    """
+
+    EXISTING_NICK = 'TestAnon_CA_Existing'
+    NEW_NICK = 'TestAnon_CA_New'
+    RENAMED_NICK = 'TestAnon_CA_Renamed'
+
+    def __init__(self, inst, dirname):
+        super().__init__(inst, dirname, self.EXISTING_NICK)
+        self.nicks += [self.NEW_NICK, self.RENAMED_NICK]
+        self.new_ca = RSA_Certificate.generateRootCA(self.NEW_NICK)
+        self.new_ca.save(self.dir)
+        log.info("Open an anonymous connection")
+        self.anon_inst = self.bind(Anonymous(inst))
+
+    def get_trust(self):
+        cert = self.dyncerts.get_cert_obj(self.EXISTING_NICK)
+        return cert.get_attr_val_utf8(DYCATTR_TRUST) if cert else None
+
+    def restore_certs(self):
+        """Remove test certificates and re-add the original one"""
+        for nick in (self.NEW_NICK, self.RENAMED_NICK):
+            if self.dyncerts.get_cert_obj(nick) is not None:
+                self.dyncerts.del_cert(nick)
+        if self.dyncerts.get_cert_obj(self.EXISTING_NICK) is None:
+            self.dyncerts.add_cert(self.existing_ca.pem, self.EXISTING_NICK, ca=True)
+        if self.get_trust() != self.orig_trust:
+            self.dyncerts.edit_cert_trust(self.EXISTING_NICK, self.orig_trust)
+
+
+@pytest.fixture(scope="function")
+def anon_dyncerts_env(setup_tls, cert_dir):
+    """Add a CA certificate and open an anonymous connection, then restore
+    the original configuration
+    """
+    env = AnonDynCertsEnv(setup_tls, cert_dir)
+    yield env
+    env.cleanup()
+
+
+@pytest.fixture(scope="function")
+def aci_dyncerts_env(setup_tls, cert_dir):
+    """Add a CA certificate, a test user and a baseline aci on
+    cn=encryption,cn=config, then restore the original configuration
+    """
+    env = DynCertsEnv(setup_tls, cert_dir, 'TestSearchAci_CA')
+    env.user_pw = 'Dyncert_Search_Pw1'
+    env.user = env.add_user(4242, env.user_pw)
+    env.baseline_aci = ('(targetattr="cn")(version 3.0; acl "dyncert baseline"; '
+                        'allow (read) userdn="ldap:///cn=nobody,cn=config";)')
+    env.encryption.add('aci', env.baseline_aci)
+    yield env
+    env.cleanup()
+
+
+def test_anonymous_cannot_configure_dynamic_certificates(topo, anon_dyncerts_env):
+    """Test that an anonymous connection cannot configure dynamic certificates
+
+    :id: 69b2287d-edac-49b6-b90d-01dfeb61dfe7
+    :setup: Standalone Instance with TLS enabled
+    :steps:
+        1. As Directory Manager, add a CA certificate dynamically
+        2. Open an anonymous connection
+        3. Anonymously add a new certificate
+        4. Anonymously modify the trust flags of the existing certificate
+        5. Anonymously rename the existing certificate
+        6. Anonymously delete the existing certificate
+        7. Anonymously modify the aci of the cn=dynamiccertificates container
+        8. After each anonymous operation not rejected with insufficient
+           access, check as Directory Manager whether the configuration
+           was really changed, then restore it
+        9. Check that no anonymous operation was accepted
+    :expectedresults:
+        1. Certificate is added
+        2. Anonymous bind succeeds
+        3. Add is rejected with insufficient access
+        4. Modify is rejected with insufficient access
+        5. Rename is rejected with insufficient access
+        6. Delete is rejected with insufficient access
+        7. Modify is rejected with insufficient access
+        8. The report tells whether the configuration was changed or not
+        9. All anonymous operations were rejected with insufficient access
+    """
+    env = anon_dyncerts_env
+    anon_aci = ('(targetattr="*")(version 3.0; acl "anonymous dyncert test"; '
+                'allow (all) userdn="ldap:///anyone";)')
+    anon_dyncerts = DynamicCerts(env.anon_inst)
+    failures = []
+
+    def attempt(desc, operation, changes):
+        """Run an anonymous operation that must be rejected.
+
+        If it is not rejected with INSUFFICIENT_ACCESS, check as Directory
+        Manager whether the configuration was really changed, record the
+        failure and restore the original configuration.
+        """
+        log.info(f"Anonymous {desc} must fail")
+        try:
+            operation()
+            outcome = "succeeded"
+        except ldap.INSUFFICIENT_ACCESS:
+            log.info(f"Anonymous {desc} rejected with INSUFFICIENT_ACCESS")
+            return
+        except Exception as e:
+            outcome = f"failed with {type(e).__name__}: {e}"
+        changed = changes()
+        if changed:
+            msg = f"Anonymous {desc} {outcome} and REALLY CHANGED the configuration: {changed}"
+        else:
+            msg = (f"Anonymous {desc} {outcome} instead of INSUFFICIENT_ACCESS "
+                   "but the configuration was not changed")
+        log.error(msg)
+        failures.append(msg)
+        env.restore_aci()
+        env.restore_certs()
+
+    def add_changes():
+        if env.dyncerts.get_cert_obj(env.NEW_NICK) is not None:
+            return f"certificate {env.NEW_NICK} was added"
+        return None
+
+    def trust_changes():
+        trust = env.get_trust()
+        if trust != env.orig_trust:
+            return f"trust flags changed from {env.orig_trust} to {trust}"
+        return None
+
+    def rename_changes():
+        changes = []
+        if env.dyncerts.get_cert_obj(env.RENAMED_NICK) is not None:
+            changes.append(f"certificate {env.RENAMED_NICK} exists")
+        if env.dyncerts.get_cert_obj(env.EXISTING_NICK) is None:
+            changes.append(f"certificate {env.EXISTING_NICK} is missing")
+        return ", ".join(changes) or None
+
+    def delete_changes():
+        if env.dyncerts.get_cert_obj(env.EXISTING_NICK) is None:
+            return f"certificate {env.EXISTING_NICK} was deleted"
+        return None
+
+    def aci_changes():
+        aci = env.get_aci()
+        if aci != env.orig_aci:
+            return f"cn=encryption,cn=config aci changed from {env.orig_aci} to {aci}"
+        return None
+
+    # Use the known DN: anonymous may not be allowed to search the entry
+    def anon_cert():
+        return DynamicCert(env.anon_inst, env.existing_dn)
+
+    attempt("add of a certificate",
+            lambda: anon_dyncerts.add_cert(env.new_ca.pem, env.NEW_NICK, ca=True),
+            add_changes)
+    attempt("modify of trust flags",
+            lambda: anon_cert().edit_trust('C,,'),
+            trust_changes)
+    attempt("rename of a certificate",
+            lambda: anon_cert().rename(f'{DYCATTR_CN}={env.RENAMED_NICK}'),
+            rename_changes)
+    attempt("delete of a certificate",
+            lambda: anon_cert().delete(),
+            delete_changes)
+    attempt("modify of the container aci",
+            lambda: DSLdapObject(env.anon_inst, DYNCERT_SUFFIX).replace('aci', anon_aci),
+            aci_changes)
+
+    assert not failures, "\n".join(failures)
+
+
+def visible_entries(conn, base, scope, filterstr):
+    """Return the entries a connection can see, keyed by lowercase DN"""
+    try:
+        entries = DSLdapObject(conn, base).search(scope=scope, filter=filterstr)
+    except ldap.NO_SUCH_OBJECT:
+        return {}
+    return {ensure_str(e.dn).lower(): e for e in entries}
+
+
+def test_anonymous_cannot_search_dynamic_certificates(topo, anon_dyncerts_env):
+    """Test that an anonymous connection cannot read dynamic certificates
+
+    :id: 34d4fc73-19ca-4712-9633-8c37178a0b8d
+    :setup: Standalone Instance with TLS enabled
+    :steps:
+        1. As Directory Manager, add a CA certificate dynamically
+        2. As Directory Manager, run a set of searches (base, one level and
+           subtree scopes, filters on cn, subject and isCA attributes)
+        3. Open an anonymous connection
+        4. Run the same searches anonymously
+    :expectedresults:
+        1. Certificate is added
+        2. Every search returns the certificate (or the container entry
+           for the base search on the container)
+        3. Anonymous bind succeeds
+        4. No search returns any entry
+    """
+    env = anon_dyncerts_env
+    cert_dn = env.existing_dn.lower()
+    searches = [
+        (DYNCERT_SUFFIX, 'base', '(objectclass=*)', DYNCERT_SUFFIX),
+        (DYNCERT_SUFFIX, 'one', '(objectclass=*)', cert_dn),
+        (DYNCERT_SUFFIX, 'subtree', '(objectclass=*)', cert_dn),
+        (DYNCERT_SUFFIX, 'subtree', f'({DYCATTR_CN}={env.EXISTING_NICK})', cert_dn),
+        (DYNCERT_SUFFIX, 'subtree',
+         f'({DYCATTR_SUBJECT}={escape_filter_chars(env.subject)})', cert_dn),
+        (DYNCERT_SUFFIX, 'subtree', f'({DYCATTR_ISCA}=TRUE)', cert_dn),
+        (cert_dn, 'base', '(objectclass=*)', cert_dn),
+    ]
+
+    log.info("Check that Directory Manager sees the entries")
+    for base, scope, filterstr, expected_dn in searches:
+        found = visible_entries(env.inst, base, scope, filterstr)
+        assert expected_dn.lower() in found, \
+            f"Directory Manager search {base} {scope} {filterstr} did not return {expected_dn}"
+
+    log.info("Check that anonymous does not see any entry")
+    for base, scope, filterstr, _ in searches:
+        found = visible_entries(env.anon_inst, base, scope, filterstr)
+        log.info(f"Anonymous search {base} {scope} {filterstr} returned {list(found)}")
+        assert not found, \
+            f"Anonymous search {base} {scope} {filterstr} returned {list(found)}"
+
+
+@pytest.mark.parametrize("aci_entry", ["container", "encryption"])
+def test_dynamic_certificates_search_follows_acis(topo, aci_dyncerts_env, aci_entry):
+    """Test that searching dynamic certificates honors the ACIs
+
+    :id: 030f6448-3cb1-4375-ae43-2bcdce3a9a31
+    :parametrized: yes
+    :setup: Standalone Instance with TLS enabled
+    :steps:
+        1. As Directory Manager, add a CA certificate dynamically, create
+           a test user and add a baseline aci on cn=encryption,cn=config
+        2. Search the certificates as the test user
+        3. Add an aci granting the user read access on cn and objectClass
+           only (on cn=dynamiccertificates or on cn=encryption,cn=config)
+        4. Search the certificate by cn as the test user
+        5. Search the certificate by subject as the test user
+        6. Replace the aci by one granting read access on all attributes
+        7. Search the certificate by subject and read
+           cn=encryption,cn=config as the test user
+        8. Restart the instance and search the certificate by subject
+           as the test user
+        9. Remove the aci
+        10. Search the certificates and cn=encryption,cn=config as the test user
+        11. Check the baseline aci on cn=encryption,cn=config
+    :expectedresults:
+        1. Success
+        2. No entry is returned
+        3. Success
+        4. The certificate is returned without its subject attribute
+        5. No entry is returned (the filter cannot test unreadable attributes)
+        6. Success
+        7. The certificate is returned with its subject attribute and
+           cn=encryption,cn=config is readable (the aci is mirrored there)
+        8. The certificate is still returned after the restart
+        9. Success
+        10. No entry is returned
+        11. The baseline aci is still present
+    """
+    env = aci_dyncerts_env
+    inst = env.inst
+    encryption = env.encryption
+    cert_dn = env.existing_dn.lower()
+    cn_filter = f'({DYCATTR_CN}={env.nicks[0]})'
+    subject_filter = f'({DYCATTR_SUBJECT}={escape_filter_chars(env.subject)})'
+    partial_aci = ('(targetattr="cn || objectClass")(version 3.0; '
+                   'acl "dyncert partial read"; allow (read, search, compare) '
+                   f'userdn="ldap:///{env.user.dn}";)')
+    full_aci = ('(targetattr="*")(version 3.0; acl "dyncert full read"; '
+                'allow (read, search, compare) '
+                f'userdn="ldap:///{env.user.dn}";)')
+
+    if aci_entry == "container":
+        aci_obj = DSLdapObject(inst, DYNCERT_SUFFIX)
+    else:
+        aci_obj = encryption
+
+    user_inst = env.bind(env.user, env.user_pw)
+
+    log.info("Without aci, the user does not see any entry")
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', '(objectclass=*)')
+    assert not found, f"User sees {list(found)} without aci"
+
+    log.info(f"Grant read access on cn and objectClass (aci on {aci_entry})")
+    aci_obj.add('aci', partial_aci)
+
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', cn_filter)
+    assert cert_dn in found, f"User does not see {cert_dn} with partial read aci"
+    assert not found[cert_dn].hasAttr(DYCATTR_SUBJECT), \
+        "User reads the subject attribute with partial read aci"
+
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', subject_filter)
+    assert not found, \
+        f"User can filter on the unreadable subject attribute: {list(found)}"
+
+    log.info(f"Current aci is {aci_obj.get_attr_vals_utf8('aci')}")
+    log.info("Grant read access on all attributes")
+    aci_obj.remove('aci', partial_aci)
+    aci_obj.add('aci', full_aci)
+
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', subject_filter)
+    assert cert_dn in found, f"User does not see {cert_dn} with full read aci"
+    assert found[cert_dn].hasAttr(DYCATTR_SUBJECT), \
+        "User cannot read the subject attribute with full read aci"
+    found = visible_entries(user_inst, encryption.dn, 'base', '(objectclass=*)')
+    assert encryption.dn.lower() in found, \
+        "User cannot read cn=encryption,cn=config with full read aci"
+
+    log.info("Check that the aci is still honored after a restart")
+    user_inst.close()
+    inst.restart()
+    user_inst = env.bind(env.user, env.user_pw)
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', subject_filter)
+    assert cert_dn in found, f"User does not see {cert_dn} after restart"
+
+    log.info("Remove the aci")
+    aci_obj.remove('aci', full_aci)
+
+    found = visible_entries(user_inst, DYNCERT_SUFFIX, 'subtree', '(objectclass=*)')
+    assert not found, f"User still sees {list(found)} after removing the aci"
+    found = visible_entries(user_inst, encryption.dn, 'base', '(objectclass=*)')
+    assert not found, "User still reads cn=encryption,cn=config after removing the aci"
+
+    log.info("Check that the baseline aci was preserved")
+    assert env.baseline_aci in encryption.get_attr_vals_utf8('aci')
 
 
 if __name__ == '__main__':

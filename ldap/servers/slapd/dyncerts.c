@@ -169,6 +169,91 @@ get_config_entry(int idx)
     return NULL;
 }
 
+/* Get a copy of the aci of an entry */
+static struct berval **
+dyncerts_get_entry_acis(Slapi_Entry *e)
+{
+    const Slapi_Value **va = slapi_entry_attr_get_valuearray(e, "aci");
+    struct berval **acis = NULL;
+
+    if (va) {
+        valuearray_get_bervalarray((Slapi_Value **)va, &acis);
+    }
+    return acis;
+}
+
+/* Tell whether the modifications change the aci attribute */
+static bool
+dyncerts_mods_have_aci(LDAPMod **mods)
+{
+    for (size_t i = 0; mods && mods[i]; i++) {
+        if (strcasecmp(mods[i]->mod_type, "aci") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The aci of cn=encryption,cn=config are mirrored on the container entry.
+ * The ACL plugin caches the ACIs per entry DN and only refreshes the entry
+ * targeted by an external operation, so when one copy changes, the ACL
+ * plugin must be told that the aci of the other entry (dn) are now acis.
+ *
+ * Must be called WITHOUT holding the config info (see dyncerts_access_allowed).
+ */
+static void
+dyncerts_update_acl_cache(const char *dn, struct berval **acis)
+{
+    Slapi_PBlock *pb = slapi_pblock_new();
+    LDAPMod acimod = {0};
+    LDAPMod *mods[2] = {&acimod, NULL};
+    Slapi_DN sdn = {0};
+
+    slapi_sdn_init_dn_byref(&sdn, dn);
+    acimod.mod_op = LDAP_MOD_REPLACE | LDAP_MOD_BVALUES;
+    acimod.mod_type = "aci";
+    acimod.mod_bvalues = acis;
+    /* Only used to build the pblock: the operation is not performed */
+    slapi_modify_internal_set_pb_ext(pb, &sdn, mods, NULL, NULL, plugin_get_default_component_id(), 0);
+    plugin_call_acl_mods_update(pb, SLAPI_OPERATION_MODIFY);
+    slapi_pblock_destroy(pb);
+    slapi_sdn_done(&sdn);
+}
+
+/*
+ * DSE callback: notified when cn=encryption,cn=config is modified.
+ * Its aci are mirrored on the container entry, so the ACL plugin cache
+ * of the container entry must be refreshed.
+ * Internal operations are skipped: like the frontend, they do not refresh
+ * the ACL plugin cache. Furthermore dyncerts_modify_cont modifies
+ * cn=encryption,cn=config internally while holding the config info, and
+ * dyncerts_modify refreshes the ACL plugin cache once it is released.
+ */
+static int
+dyncerts_encryption_config_modify_cb(Slapi_PBlock *pb,
+    Slapi_Entry *entryBefore __attribute__((unused)),
+    Slapi_Entry *entryAfter,
+    int *returncode,
+    char *returntext __attribute__((unused)),
+    void *arg __attribute__((unused)))
+{
+    Slapi_Operation *op = NULL;
+    LDAPMod **mods = NULL;
+
+    slapi_pblock_get(pb, SLAPI_OPERATION, &op);
+    slapi_pblock_get(pb, SLAPI_MODIFY_MODS, &mods);
+    if (op && !slapi_operation_is_flag_set(op, SLAPI_OP_FLAG_INTERNAL) &&
+        dyncerts_mods_have_aci(mods)) {
+        struct berval **acis = dyncerts_get_entry_acis(entryAfter);
+
+        dyncerts_update_acl_cache(DYNCERTS_SUFFIX, acis);
+        ber_bvecfree(acis);
+    }
+    *returncode = LDAP_SUCCESS;
+    return SLAPI_DSE_CALLBACK_OK;
+}
+
 /* Backend callback (freeing search set pair) */
 void
 dyncerts_search_set_release(void **pss)
@@ -1319,6 +1404,121 @@ dyncerts_import_entry(Slapi_Entry *e, char *errmsg, bool verifyOnly)
     return rc;
 }
 
+/*
+ * Check that the requestor is allowed to perform the operation.
+ *
+ * e is the entry to check. If it is NULL, the entry is looked up from sdn
+ * (with the attrs attributes).
+ * If mods is not NULL, the write access is checked for the modifications,
+ * otherwise access is checked with flags.
+ * The result is stored in *rc. If the entry does not exist, LDAP_SUCCESS is
+ * stored so that the operation reports the error.
+ *
+ * Returns a copy of the entry that was looked up and allowed (to be freed
+ * by the caller), or NULL (e provided, entry not found or access denied).
+ * Since the access is checked without holding the config info, the caller
+ * must check, once it holds the config info, that the entry it is updating
+ * is still the same (see dyncerts_same_entry).
+ *
+ * Must be called WITHOUT holding the config info (i.e before
+ * read_config_info()): the acl plugin may perform internal searches that
+ * would call read_config_info()/free_config_info() and release the config
+ * info and the mutex of the current operation.
+ * The entry is generated while holding the config info (needed to compute
+ * some attributes) but the access is checked once it is released (the
+ * search set entries are copies that remain valid).
+ */
+static Slapi_Entry *
+dyncerts_access_allowed(Slapi_PBlock *pb, Slapi_Entry *e, const Slapi_DN *sdn,
+                        char **attrs, LDAPMod **mods, int access, int flags,
+                        char *errmsg, int *rc)
+{
+    Slapi_Entry *checked_e = NULL;
+    char *errbuf = NULL;
+    DCSS *ss = NULL;
+
+    *rc = LDAP_SUCCESS;
+    if (e == NULL) {
+        if (sdn == NULL) {
+            *rc = LDAP_OPERATIONS_ERROR;
+            return NULL;
+        }
+        read_config_info();
+        e = dyncerts_find_entry(sdn, LDAP_SCOPE_BASE, attrs, &ss);
+        free_config_info();
+        if (e == NULL) {
+            ss_destroy(&ss);
+            return NULL;
+        }
+    }
+    if (mods) {
+        *rc = plugin_call_acl_mods_access(pb, e, mods, &errbuf);
+    } else {
+        *rc = plugin_call_acl_plugin(pb, e, NULL, NULL, access, flags, &errbuf);
+    }
+    if (*rc != LDAP_SUCCESS && errbuf && errbuf[0]) {
+        PL_strncpyz(errmsg, errbuf, SLAPI_DSE_RETURNTEXT_SIZE);
+    }
+    if (*rc == LDAP_SUCCESS && ss != NULL) {
+        checked_e = slapi_entry_dup(e);
+    }
+    slapi_ch_free_string(&errbuf);
+    ss_destroy(&ss);
+    return checked_e;
+}
+
+/* Tell whether all the attribute values of e1 are in e2 */
+static bool
+dyncerts_entry_values_included(const Slapi_Entry *e1, const Slapi_Entry *e2)
+{
+    Slapi_Attr *attr = NULL;
+
+    for (int r = slapi_entry_first_attr(e1, &attr); r == 0;
+         r = slapi_entry_next_attr(e1, attr, &attr)) {
+        Slapi_Value *v = NULL;
+        char *type = NULL;
+
+        slapi_attr_get_type(attr, &type);
+        for (int i = slapi_attr_first_value(attr, &v); i != -1;
+             i = slapi_attr_next_value(attr, i, &v)) {
+            if (!slapi_entry_attr_has_syntax_value(e2, type, v)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/*
+ * Tell whether the entry found while holding the config info is the one
+ * whose access was checked by dyncerts_access_allowed (checked_e may be NULL
+ * if the entry did not exist at that time).
+ * The entries are generated from the certificates, so they are compared by
+ * DN and attribute values.
+ */
+static bool
+dyncerts_same_entry(const Slapi_Entry *e, const Slapi_Entry *checked_e)
+{
+    if (e == NULL || checked_e == NULL) {
+        return e == checked_e;
+    }
+    if (slapi_sdn_compare(slapi_entry_get_sdn_const(e),
+                          slapi_entry_get_sdn_const(checked_e)) != 0) {
+        return false;
+    }
+    return dyncerts_entry_values_included(e, checked_e) &&
+           dyncerts_entry_values_included(checked_e, e);
+}
+
+/* Report that the entry changed since its access was checked */
+static int
+dyncerts_entry_changed(const char *dn, char *errmsg)
+{
+    PR_snprintf(errmsg, SLAPI_DSE_RETURNTEXT_SIZE,
+                "Entry %s was changed by another operation, please retry", dn);
+    return LDAP_BUSY;
+}
+
 /* Backend callback (add operation) */
 int
 dyncerts_add(Slapi_PBlock *pb)
@@ -1336,14 +1536,21 @@ dyncerts_add(Slapi_PBlock *pb)
     /*
      * Get the database, the dn and the entry to add
      */
-    read_config_info();
     if (slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &pdcerts) < 0 ||
         slapi_pblock_get(pb, SLAPI_ADD_TARGET_SDN, &sdn) < 0 ||
-        slapi_pblock_get(pb, SLAPI_ADD_ENTRY, &e) < 0 || (NULL == pdcerts)) {
+        slapi_pblock_get(pb, SLAPI_ADD_ENTRY, &e) < 0 || (NULL == pdcerts) ||
+        (NULL == e)) {
         rc = LDAP_OPERATIONS_ERROR;
+    } else {
+        dn = slapi_sdn_get_dn(slapi_entry_get_sdn_const(e));
+        /* Check access before reading the config info (see dyncerts_access_allowed) */
+        (void) dyncerts_access_allowed(pb, e, NULL, NULL, NULL, SLAPI_ACL_ADD,
+                                       ACLPLUGIN_ACCESS_DEFAULT, returntext, &rc);
+    }
+    read_config_info();
+    if (rc != LDAP_SUCCESS) {
         goto done;
     }
-    dn = slapi_sdn_get_dn(slapi_entry_get_sdn_const(e));
 
     /* Check entry attributes */
     (void) dyncert_nickname_from_dn(&n, sdn);
@@ -1559,27 +1766,47 @@ dyncerts_modify(Slapi_PBlock *pb)
     const char *dn = NULL;
     Slapi_DN *sdn = NULL;
     DCSS *ss = NULL;
+    char *aci_attrs[] = { "aci", NULL };
+    struct berval **new_acis = NULL;
+    bool update_acl_cache = false;
+    Slapi_Entry *checked_e = NULL;
 
     /*
      * Get the database, the dn and the modifiers
      */
-    read_config_info();
     PR_ASSERT(pb);
     if (slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &pdcerts) < 0 ||
         slapi_pblock_get(pb, SLAPI_MODIFY_TARGET_SDN, &sdn) < 0 ||
         slapi_pblock_get(pb, SLAPI_MODIFY_MODS, &mods) < 0 || (NULL == pdcerts)) {
         rc = LDAP_OPERATIONS_ERROR;
+    } else {
+        dn = slapi_sdn_get_dn(sdn);
+        /* Check access before reading the config info (see dyncerts_access_allowed) */
+        checked_e = dyncerts_access_allowed(pb, NULL, sdn, aci_attrs, mods,
+                                            SLAPI_ACL_WRITE, ACLPLUGIN_ACCESS_DEFAULT,
+                                            returntext, &rc);
+    }
+    read_config_info();
+    if (rc != LDAP_SUCCESS) {
         goto done;
     }
-
-    dn = slapi_sdn_get_dn(sdn);
-    e = dyncerts_find_entry(sdn, LDAP_SCOPE_BASE, NULL, &ss);
+    /* Get the container entry with its aci so that the mods apply on them */
+    e = dyncerts_find_entry(sdn, LDAP_SCOPE_BASE, aci_attrs, &ss);
     if (!e) {
         rc = LDAP_NO_SUCH_OBJECT;
         goto done;
     }
+    if (!dyncerts_same_entry(e, checked_e)) {
+        rc = dyncerts_entry_changed(dn, returntext);
+        goto done;
+    }
     if (e == ss->entries[0]) {
         rc =  dyncerts_modify_cont(e, mods, ss, returntext);
+        if (rc == LDAP_SUCCESS && dyncerts_mods_have_aci(mods)) {
+            /* The aci were copied on cn=encryption,cn=config */
+            new_acis = dyncerts_get_entry_acis(e);
+            update_acl_cache = true;
+        }
     } else {
         rc =  dyncerts_modify_cert(pb, e, mods, ss, returntext);
     }
@@ -1590,8 +1817,17 @@ done:
                       "Modify operation of entry %s failed: rc=%d : %s\n",
                       dn, rc, returntext);
     }
+    slapi_entry_free(checked_e);
     ss_destroy(&ss);
     free_config_info();
+    if (update_acl_cache) {
+        /*
+         * The copy is done by an internal operation, so the ACL plugin
+         * did not refresh its cache for cn=encryption,cn=config
+         */
+        dyncerts_update_acl_cache(CONFIG_DN2, new_acis);
+        ber_bvecfree(new_acis);
+    }
     slapi_send_ldap_result(pb, rc, NULL, returntext[0] ? returntext : NULL, 0, NULL);
 
     return rc;
@@ -1707,22 +1943,34 @@ dyncerts_delete(Slapi_PBlock *pb)
     Slapi_DN *sdn = NULL;
     Nickname_t n = {0};
     DCSS *ss = NULL;
+    Slapi_Entry *checked_e = NULL;
 
     /*
      * Get the backend context and the dn
      */
-    read_config_info();
     if (slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &pdcerts) < 0 ||
         slapi_pblock_get(pb, SLAPI_DELETE_TARGET_SDN, &sdn) < 0 ||
         (pdcerts == NULL)) {
         rc = LDAP_OPERATIONS_ERROR;
+    } else {
+        dn = slapi_sdn_get_dn(sdn);
+        /* Check access before reading the config info (see dyncerts_access_allowed) */
+        checked_e = dyncerts_access_allowed(pb, NULL, sdn, NULL, NULL,
+                                            SLAPI_ACL_DELETE, ACLPLUGIN_ACCESS_DEFAULT,
+                                            returntext, &rc);
+    }
+    read_config_info();
+    if (rc != LDAP_SUCCESS) {
         goto done;
     }
     /* Check that the entry exists */
-    dn = slapi_sdn_get_dn(sdn);
     e = dyncerts_find_entry(sdn, LDAP_SCOPE_BASE, NULL, &ss);
     if (e==NULL) {
         rc = LDAP_NO_SUCH_OBJECT;
+        goto done;
+    }
+    if (!dyncerts_same_entry(e, checked_e)) {
+        rc = dyncerts_entry_changed(dn, returntext);
         goto done;
     }
     nickname = dyncert_nickname_from_dn(&n, sdn);
@@ -1740,6 +1988,7 @@ done:
                       "Delete operation of entry %s failed: rc=%d : %s\n",
                       dn, rc, returntext);
     }
+    slapi_entry_free(checked_e);
     ss_destroy(&ss);
     free_config_info();
     slapi_send_ldap_result(pb, rc, NULL, returntext[0] ? returntext : NULL, 0, NULL);
@@ -1852,22 +2101,30 @@ dyncerts_rename(Slapi_PBlock *pb)
     Nickname_t n_new = {0};
     const char *new_sup = NULL;
     const char *new_dn = NULL;
+    Slapi_Entry *checked_e = NULL;
 
-    read_config_info();
-    slapi_pblock_get(pb, SLAPI_MODRDN_TARGET_SDN, &sdn);
     /*
-     * Get the backend context and the dn
+     * Get the backend context, the dn and the new rdn
      */
     if (slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &pdcerts) < 0 ||
         slapi_pblock_get(pb, SLAPI_MODRDN_TARGET_SDN, &sdn) < 0 ||
-        (pdcerts == NULL)) {
+        slapi_pblock_get(pb, SLAPI_MODRDN_NEWRDN, &new_rdn) < 0 ||
+        (pdcerts == NULL) || (new_rdn == NULL)) {
         rc = LDAP_OPERATIONS_ERROR;
-        goto done;
+    } else {
+        old_dn = slapi_sdn_get_dn(sdn);
+        /*
+         * Check access before reading the config info (see dyncerts_access_allowed)
+         * Like ldbm, check the write access to the target entry even if it
+         * is renamed with its own name. There is no need to check the access
+         * to a new superior: the only valid parent is the container entry.
+         */
+        checked_e = dyncerts_access_allowed(pb, NULL, sdn, NULL, NULL,
+                                            SLAPI_ACL_WRITE, ACLPLUGIN_ACCESS_MODRDN,
+                                            returntext, &rc);
     }
-    old_dn = slapi_sdn_get_dn(sdn);
-    slapi_pblock_get(pb, SLAPI_MODRDN_NEWRDN, &new_rdn);
-    if (new_rdn == NULL) {
-        rc = LDAP_OPERATIONS_ERROR;
+    read_config_info();
+    if (rc != LDAP_SUCCESS) {
         goto done;
     }
     slapi_pblock_get(pb, SLAPI_MODRDN_NEWSUPERIOR_SDN, &sdn_newsup);
@@ -1884,11 +2141,17 @@ dyncerts_rename(Slapi_PBlock *pb)
         goto done;
     }
     e = dyncerts_find_entry(sdn, LDAP_SCOPE_BASE, NULL, &ss);
-    ss_destroy(&ss);
     if (e == NULL) {
+        ss_destroy(&ss);
         rc = LDAP_NO_SUCH_OBJECT;
         goto done;
     }
+    if (!dyncerts_same_entry(e, checked_e)) {
+        ss_destroy(&ss);
+        rc = dyncerts_entry_changed(old_dn, returntext);
+        goto done;
+    }
+    ss_destroy(&ss);
     old_nickname = dyncert_nickname_from_dn(&n_old, sdn);
     if (!old_nickname) {
         /* Attempt to delete the container entry */
@@ -1915,6 +2178,7 @@ done:
                       "Modrdn operation of entry %s failed: rc=%d : %s\n",
                       old_dn, rc, returntext);
     }
+    slapi_entry_free(checked_e);
     slapi_sdn_done(&sdn_new);
     free_config_info();
     slapi_send_ldap_result(pb, rc, NULL, returntext[0] ? returntext : NULL, 0, NULL);
@@ -1952,6 +2216,11 @@ dyncert_init_be()
 
         slapi_sdn_init_dn_byref(&pdyncerts.suffix_sdn, DYNCERTS_SUFFIX);
         be_addsuffix(be, &pdyncerts.suffix_sdn);
+
+        /* Keep the ACL plugin cache of the container aci up to date */
+        slapi_config_register_callback(SLAPI_OPERATION_MODIFY, DSE_FLAG_POSTOP,
+                                       CONFIG_DN2, LDAP_SCOPE_BASE, "(objectclass=*)",
+                                       dyncerts_encryption_config_modify_cb, NULL);
     }
     pthread_mutex_unlock(&mutex);
     return pdyncerts.be;
