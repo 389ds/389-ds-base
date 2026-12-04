@@ -22,6 +22,9 @@ struct _ImportJob;        /* fully defined in import.h */
  * attr.c
  */
 struct attrinfo *attrinfo_new(void);
+void attrinfo_begin_reindex(struct attrinfo *ai, int rebuild_mask);
+void attrinfo_clear_reindex_pending(struct attrinfo *ai);
+int attrinfo_apply_partial_reindex_mask(backend *be, const char *attr_type, int type_mask);
 void attrinfo_delete(struct attrinfo **pp);
 void attrinfo_delete_from_tree(backend *be, struct attrinfo *ai);
 void ainfo_get(backend *be, char *type, struct attrinfo **at);
