@@ -179,6 +179,32 @@ class TaskWarning(IntEnum):
     WARN_UPGRADE_DN_FORMAT_SPACE    = (1 << 2)
     WARN_SKIPPED_IMPORT_ENTRY       = (1 << 3)
 
+
+# Bitmask of all defined task-warning bits (see TaskWarning). When an ns-slapd
+# exemode task (e.g. ldif2db) succeeds it exits with a bitmask of these warning
+# bits; a non-zero exit code that only sets bits within this mask therefore
+# means "succeeded with warnings", while an exit code that sets any bit outside
+# it (for example 255 from a -1 error return) is a real failure.
+TASK_WARNING_MASK = int(TaskWarning.WARN_UPGARDE_DN_FORMAT_ALL
+                        | TaskWarning.WARN_UPGRADE_DN_FORMAT
+                        | TaskWarning.WARN_UPGRADE_DN_FORMAT_SPACE
+                        | TaskWarning.WARN_SKIPPED_IMPORT_ENTRY)
+
+
+def is_skipped_entry_warning(returncode):
+    """Return True if an ns-slapd import (ldif2db) exit code indicates the
+    import succeeded but skipped one or more entries.
+
+    The skipped-entry warning is one bit of a warning bitmask, so it must be
+    detected with a bitwise test rather than an exact comparison: it can be
+    combined with other warning bits (e.g. a DN-format warning, giving an exit
+    code such as 10). Exit codes that set any bit outside TASK_WARNING_MASK
+    (e.g. 255 from a real error) are treated as failures, not warnings.
+    """
+    return (bool(returncode & TaskWarning.WARN_SKIPPED_IMPORT_ENTRY)
+            and (returncode & ~TASK_WARNING_MASK) == 0)
+
+
 RDN_REPLICA = "cn=replica"
 
 RETROCL_SUFFIX = "cn=changelog"
