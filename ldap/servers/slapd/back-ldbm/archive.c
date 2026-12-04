@@ -16,8 +16,6 @@
 #include "back-ldbm.h"
 #include "dblayer.h"
 
-#define NO_OBJECT ((Object*)-1)
-
 int
 ldbm_temporary_close_all_instances(Slapi_PBlock *pb)
 {
@@ -58,7 +56,7 @@ ldbm_temporary_close_all_instances(Slapi_PBlock *pb)
                 inst = (ldbm_instance *)object_get_data(inst_obj2);
                 instance_set_not_busy(inst);
             }
-            if (inst_obj2 && inst_obj2 != inst_obj)
+            if (inst_obj2)
                 object_release(inst_obj2);
             object_release(inst_obj);
             goto out;
@@ -193,6 +191,10 @@ ldbm_back_archive2ldbm(Slapi_PBlock *pb)
         }
     }
     if (!run_from_cmdline) {
+        /* A scheduled sweep must wait through both environment and suffix reopen. */
+        PR_Lock(li->li_config_mutex);
+        li->li_online_restores++;
+        PR_Unlock(li->li_config_mutex);
         return_value = ldbm_temporary_close_all_instances(pb);
         if (0 != return_value) {
             goto out;
@@ -257,11 +259,24 @@ ldbm_back_archive2ldbm(Slapi_PBlock *pb)
     }
 
 out:
+    if (!run_from_cmdline) {
+        PR_Lock(li->li_config_mutex);
+        li->li_online_restores--;
+        PR_Unlock(li->li_config_mutex);
+    }
     if (priv && run_from_cmdline && (0 == return_value)) {
         priv->dblayer_restore_file_update_fn(li, directory);
     }
     slapi_ch_free_string(&directory);
     return return_value;
+}
+
+static void
+archive_release_instance(void **arg)
+{
+    Object *obj = *arg;
+    instance_set_not_busy(object_get_data(obj));
+    object_release(obj);
 }
 
 int
@@ -276,7 +291,7 @@ ldbm_back_ldbm2archive(Slapi_PBlock *pb)
     int run_from_cmdline = 0;
     Slapi_Task *task;
     struct stat sbuf;
-    Object *last_busy_inst_obj = NO_OBJECT;
+    DataList busy_instances = {0};
 
     slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &li);
     slapi_pblock_get(pb, SLAPI_SEQ_VAL, &rawdirectory);
@@ -321,6 +336,33 @@ ldbm_back_ldbm2archive(Slapi_PBlock *pb)
         slapi_ch_free_string(&bakdir);
     } else {
         directory = slapi_ch_strdup(rawdirectory);
+    }
+
+    /* Claim the instances before touching either generation of the archive. */
+    dl_init(&busy_instances, 0);
+    for (Object *obj = objset_first_obj(li->li_instance_set); obj;
+         obj = objset_next_obj(li->li_instance_set, obj)) {
+        ldbm_instance *inst = object_get_data(obj);
+        PRBool claimed = instance_set_busy(inst) == 0;
+        if (claimed) {
+            object_acquire(obj);
+            dl_add(&busy_instances, obj);
+        }
+        if (!claimed || dblayer_in_import(inst) != 0) {
+            slapi_log_err(SLAPI_LOG_WARNING,
+                          "ldbm_back_ldbm2archive", "Backend '%s' is already in the middle of "
+                                                    "another task and cannot be disturbed.\n",
+                          inst->inst_name);
+            if (task) {
+                slapi_task_log_notice(task,
+                                      "Backend '%s' is already in the middle of "
+                                      "another task and cannot be disturbed.",
+                                      inst->inst_name);
+            }
+            object_release(obj);
+            return_value = -1;
+            goto out;
+        }
     }
 
     if (stat(directory, &sbuf) == 0) {
@@ -377,72 +419,27 @@ ldbm_back_ldbm2archive(Slapi_PBlock *pb)
             goto out;
         }
     }
-    if (0 != MKDIR(directory, SLAPD_DEFAULT_DIR_MODE) && EEXIST != errno) {
-        const char *msg = dblayer_strerror(errno);
+    PRBool created_directory = MKDIR(directory, SLAPD_DEFAULT_DIR_MODE) == 0;
+    if (!created_directory) {
+        int err = errno;
+        const char *msg = dblayer_strerror(err);
 
         slapi_log_err(SLAPI_LOG_ERR,
                       "ldbm_back_ldbm2archive", "mkdir(%s) failed; errno %i (%s)\n",
-                      directory, errno, msg ? msg : "unknown");
+                      directory, err, msg ? msg : "unknown");
         if (task) {
             slapi_task_log_notice(task, "mkdir(%s) failed; errno %i (%s)",
-                                  directory, errno, msg ? msg : "unknown");
+                                  directory, err, msg ? msg : "unknown");
         }
         return_value = -1;
-        goto err;
-    }
-
-    /* to avoid conflict w/ import, do this check for commandline, as well */
-    {
-        ldbm_instance *inst = NULL;
-
-        /* server is up -- mark all backends busy */
-        for (last_busy_inst_obj = objset_first_obj(li->li_instance_set); last_busy_inst_obj;
-             last_busy_inst_obj = objset_next_obj(li->li_instance_set, last_busy_inst_obj)) {
-            inst = (ldbm_instance *)object_get_data(last_busy_inst_obj);
-
-            /* check if an import/restore is already ongoing... */
-            if (instance_set_busy(inst) != 0 || dblayer_in_import(inst) != 0) {
-                slapi_log_err(SLAPI_LOG_WARNING,
-                              "ldbm_back_ldbm2archive", "Backend '%s' is already in the middle of "
-                                                        "another task and cannot be disturbed.\n",
-                              inst->inst_name);
-                if (task) {
-                    slapi_task_log_notice(task,
-                                          "Backend '%s' is already in the middle of "
-                                          "another task and cannot be disturbed.",
-                                          inst->inst_name);
-                }
-                goto err;
-            }
+        if (!dir_bak || err == EEXIST) {
+            goto out; /* Never replace a destination another process created. */
         }
-    }
-
-    /* tell it to archive */
-    return_value = dblayer_backup(li, directory, task);
-    if (return_value) {
-        slapi_log_err(SLAPI_LOG_BACKLDBM,
-                      "ldbm_back_ldbm2archive", "dblayer_backup failed (%d).\n", return_value);
-        goto err;
-    }
-
-err:
-    /* Clear all BUSY flags that have been previously set */
-    if (last_busy_inst_obj != NO_OBJECT) {
-        ldbm_instance *inst;
-        Object *inst_obj;
-
-        for (inst_obj = objset_first_obj(li->li_instance_set);
-             inst_obj && (inst_obj != last_busy_inst_obj);
-             inst_obj = objset_next_obj(li->li_instance_set, inst_obj)) {
-            inst = (ldbm_instance *)object_get_data(inst_obj);
-            instance_set_not_busy(inst);
-        }
-        if (last_busy_inst_obj != NULL) {
-            /* release last seen object for aborted objset_next_obj iterations */
-            if (inst_obj != NULL) {
-                object_release(inst_obj);
-            }
-            object_release(last_busy_inst_obj);
+    } else {
+        return_value = dblayer_backup(li, directory, task);
+        if (return_value) {
+            slapi_log_err(SLAPI_LOG_BACKLDBM,
+                          "ldbm_back_ldbm2archive", "dblayer_backup failed (%d).\n", return_value);
         }
     }
     if (return_value) {
@@ -463,7 +460,9 @@ err:
                                       directory);
             }
         }
-        ldbm_delete_dirs(directory);
+        if (created_directory) {
+            ldbm_delete_dirs(directory);
+        }
         if (dir_bak && (PR_SUCCESS != PR_Rename(dir_bak, directory))) {
             PRErrorCode prerr = PR_GetError();
             slapi_log_err(SLAPI_LOG_ERR,
@@ -483,6 +482,7 @@ err:
         }
     }
 out:
+    dl_cleanup(&busy_instances, archive_release_instance);
     /* close the database down again */
     if (run_from_cmdline &&
         0 != dblayer_close(li, DBLAYER_ARCHIVE_MODE | DBLAYER_NO_DBTHREADS_MODE)) {

@@ -2038,6 +2038,17 @@ test_slapd_LDFLAGS = $(AM_CPPFLAGS) $(CMOCKA_LINKS)
 test_slapd_CPPFLAGS =	$(AM_CPPFLAGS) $(DSPLUGIN_CPPFLAGS) $(DSINTERNAL_CPPFLAGS) \
 						-I$(srcdir)/ldap/servers/plugins/pwdstorage
 
+if !WITH_LIBBDB_RO
+test_slapd_SOURCES += test/plugins/bdb/compact.c test/plugins/bdb/archive.c
+test_slapd_CPPFLAGS += $(DB_INC)
+test_slapd_LDADD += libback-ldbm.la @db_lib@ -ldb-@db_libver@
+if BUNDLE_LIBDB
+test_slapd_LDADD += libback-bdb.la
+# Run the unit test before the bundled library is installed.
+test_slapd_LDFLAGS += -R$(abspath @db_incdir@/.libs)
+endif
+endif
+
 if ENABLE_HIBP
 test_slapd_SOURCES += test/libslapd/hibp/parse.c
 test_slapd_LDADD += $(CURL_LIBS)

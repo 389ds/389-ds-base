@@ -193,7 +193,7 @@ int
 instance_set_busy(ldbm_instance *inst)
 {
     PR_Lock(inst->inst_config_mutex);
-    if (is_instance_busy(inst)) {
+    if (is_instance_busy(inst) || inst->inst_bdb_compaction == BDB_COMPACTION_ACTIVE) {
         PR_Unlock(inst->inst_config_mutex);
         return -1;
     }
@@ -207,7 +207,7 @@ int
 instance_set_busy_and_readonly(ldbm_instance *inst)
 {
     PR_Lock(inst->inst_config_mutex);
-    if (is_instance_busy(inst)) {
+    if (is_instance_busy(inst) || inst->inst_bdb_compaction == BDB_COMPACTION_ACTIVE) {
         PR_Unlock(inst->inst_config_mutex);
         return -1;
     }
