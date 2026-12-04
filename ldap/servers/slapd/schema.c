@@ -5564,7 +5564,7 @@ schema_at_compare(struct asyntaxinfo *at_1, struct asyntaxinfo *at_2, char *mess
         if (debug_logging) {
             slapi_log_err(SLAPI_LOG_REPL, "schema_at_compare", "%s schema attribute [%s] is not "
                                                                "\"single-valued\" \n",
-                          message, at_1->asi_name);
+                          message, at_2->asi_name);
         }
         return -1;
     }
