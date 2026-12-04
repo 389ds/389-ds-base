@@ -55,6 +55,7 @@ attrinfo_delete(struct attrinfo **pp)
         (*pp)->ai_key_cmp_fn = NULL;
         slapi_ch_free((void **)&((*pp)->ai_type));
         charray_free((*pp)->ai_index_rules);
+        slapi_ch_free((void **)&((*pp)->ai_substr_lens));
         slapi_ch_free((void **)&((*pp)->ai_attrcrypt));
         attr_done(&((*pp)->ai_sattr));
         attrinfo_delete_idlistinfo(&(*pp)->ai_idlistinfo);
@@ -109,15 +110,10 @@ attrinfo_delete_from_tree(backend *be, struct attrinfo *ai)
 }
 
 /*
- * Called when a duplicate "index" line is encountered.
- *
- * returns 1 => original from init code, indexmask updated
- *       2 => original not from init code, warn the user
- *
- * Hard coded to return a 1 always...
- *
+ * avl_insert duplicate callback: same attribute name, new index config parsed
+ * into b.  Copy incoming settings onto the tree node (a); the caller frees b.
+ * Always returns 1 so avl_insert reports a duplicate was handled.
  */
-
 static int
 ainfo_dup(
     caddr_t val1,
@@ -126,15 +122,11 @@ ainfo_dup(
     struct attrinfo *a = (struct attrinfo *)val1;
     struct attrinfo *b = (struct attrinfo *)val2;
 
-    /* merge duplicate indexing information */
-    if (b->ai_indexmask == 0 || b->ai_indexmask == INDEX_OFFLINE) {
-        a->ai_indexmask = INDEX_OFFLINE; /* turns off all indexes */
-        charray_free(a->ai_index_rules);
-        a->ai_index_rules = NULL;
-    }
-    a->ai_indexmask |= b->ai_indexmask;
+    a->ai_indexmask = b->ai_indexmask;
+    charray_free(a->ai_index_rules);
+    a->ai_index_rules = NULL;
     if (b->ai_indexmask & INDEX_RULES) {
-        charray_merge(&a->ai_index_rules, b->ai_index_rules, 1);
+        a->ai_index_rules = charray_dup(b->ai_index_rules);
     }
     /* free the old idlistinfo from a - transfer the list from b to a */
     attrinfo_delete_idlistinfo(&a->ai_idlistinfo);
@@ -144,6 +136,7 @@ ainfo_dup(
     /* copy cmp functions and substr lengths */
     a->ai_key_cmp_fn = b->ai_key_cmp_fn;
     a->ai_dup_cmp_fn = b->ai_dup_cmp_fn;
+    slapi_ch_free((void **)&a->ai_substr_lens);
     if (b->ai_substr_lens) {
         size_t substrlen = sizeof(int) * INDEX_SUBSTRLEN;
         a->ai_substr_lens = (int *)slapi_ch_calloc(1, substrlen);
