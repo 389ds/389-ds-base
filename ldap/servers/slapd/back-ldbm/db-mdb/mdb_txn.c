@@ -41,10 +41,10 @@ cleanup_mdbtxn_stack(void *arg)
     dbmdb_txn_t *txn2;
 
     *anchor = NULL;
-    if (anchor == (dbmdb_txn_t **) PR_GetThreadPrivate(thread_private_mdb_txn_stack)) {
-        PR_SetThreadPrivate(thread_private_mdb_txn_stack, NULL);
-    }
-    slapi_ch_free((void**)&anchor);
+    /* Do not PR_SetThreadPrivate here: this runs as the TLS destructor (or from
+     * shutdown_mdbtxn clearing TLS).  Calling SetThreadPrivate again would
+     * re-enter this function and double-free anchor. */
+    slapi_ch_free((void **)&anchor);
     while (txn) {
         txn2 = txn->parent;
         if (dbmdb_is_env_open()) {
@@ -74,8 +74,7 @@ static dbmdb_txn_t **get_mdbtxnanchor(void)
 
 void shutdown_mdbtxn(void)
 {
-    dbmdb_txn_t **anchor = (dbmdb_txn_t **) PR_GetThreadPrivate(thread_private_mdb_txn_stack);
-    if (anchor) {
+    if (PR_GetThreadPrivate(thread_private_mdb_txn_stack) != NULL) {
         PR_SetThreadPrivate(thread_private_mdb_txn_stack, NULL);
     }
 }

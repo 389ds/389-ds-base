@@ -115,6 +115,7 @@ int dblayer_txn_begin(backend *be, back_txnid parent_txn, back_txn *txn);
 int dblayer_txn_commit(backend *be, back_txn *txn);
 int dblayer_txn_abort(backend *be, back_txn *txn);
 void dblayer_init_pvt_txn(void);
+void dblayer_destroy_txn_stack(void);
 void entryrdn_decode_data(backend *be, void *rdn_elem, ID *id, int *nrdnlen, char **nrdn, int *rdnlen, char **rdn);
 
 #define RDN_BULK_FETCH_BUFFER_SIZE (8 * 1024)
@@ -1184,12 +1185,14 @@ importdb(const char *dbimpl_name, const char *filename, const char *dump_name)
 
     if (!dump) {
         printf("Error: Failed to open dump file %s. Error %d: %s\n", dump_name, errno, strerror(errno));
+        dblayer_destroy_txn_stack();
         return 1;
     }
 
     if (dblayer_private_open(dbimpl_name, filename, 1, &be, &env, &db)) {
         printf("Error: Can't initialize db plugin: %s\n", dbimpl_name);
         fclose(dump);
+        dblayer_destroy_txn_stack();
         return 1;
     }
 
@@ -1231,8 +1234,10 @@ importdb(const char *dbimpl_name, const char *filename, const char *dump_name)
     dblayer_value_free(be, &data);
     if (dblayer_private_close(&be, &env, &db)) {
         printf("Error: Unable to shutdown the db plugin: %s\n", dblayer_strerror(1));
+        dblayer_destroy_txn_stack();
         return 1;
     }
+    dblayer_destroy_txn_stack();
     return ret;
 }
 
