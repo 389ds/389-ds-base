@@ -2812,11 +2812,10 @@ int
 dbmdb_public_private_open(backend *be, const char *db_filename, int rw, dbi_env_t **env, dbi_db_t **db)
 {
     struct ldbminfo *li = (struct ldbminfo *)be->be_database->plg_private;
-    dbmdb_ctx_t *ctx = (dbmdb_ctx_t*) slapi_ch_calloc(1, sizeof *ctx);
+    dbmdb_ctx_t *ctx = MDB_CONFIG(li);
     dbmdb_dbi_t *dbi = NULL;
     const char *dbname = NULL;
 
-    li->li_dblayer_config = ctx;
     int rc = find_mdb_home(db_filename, ctx->home, &dbname);
     if (rc)
         return DBI_RC_NOTFOUND;
@@ -2840,12 +2839,22 @@ dbmdb_public_private_open(backend *be, const char *db_filename, int rw, dbi_env_
 int
 dbmdb_public_private_close(struct ldbminfo *li, dbi_env_t **env, dbi_db_t **db)
 {
-    if (*db)
+    dbmdb_ctx_t *ctx = li ? MDB_CONFIG(li) : NULL;
+
+    if (db && *db) {
         dbmdb_public_db_op(*db, NULL, DBI_OP_CLOSE, NULL, NULL);
-    *db = NULL;
-    if (*env)
-        mdb_env_close((MDB_env*)*env);
-    *env = NULL;
+        *db = NULL;
+    }
+    if (ctx) {
+        dbmdb_ctx_close(ctx);
+        if (env) {
+            *env = NULL;
+        }
+    } else if (env && *env) {
+        mdb_env_close((MDB_env *)*env);
+        *env = NULL;
+    }
+    shutdown_mdbtxn();
     return 0;
 }
 
