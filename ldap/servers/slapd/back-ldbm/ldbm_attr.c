@@ -1,6 +1,6 @@
 /** BEGIN COPYRIGHT BLOCK
  * Copyright (C) 2001 Sun Microsystems, Inc. Used by permission.
- * Copyright (C) 2005 Red Hat, Inc.
+ * Copyright (C) 2026 Red Hat, Inc.
  * All rights reserved.
  *
  * License: GPL (version 3 or any later version).
@@ -56,6 +56,7 @@ attrinfo_delete(struct attrinfo **pp)
         slapi_ch_free((void **)&((*pp)->ai_type));
         charray_free((*pp)->ai_index_rules);
         slapi_ch_free((void **)&((*pp)->ai_attrcrypt));
+        slapi_ch_free((void **)&((*pp)->ai_substr_lens));
         attr_done(&((*pp)->ai_sattr));
         attrinfo_delete_idlistinfo(&(*pp)->ai_idlistinfo);
         if ((*pp)->ai_dblayer) {
@@ -112,7 +113,7 @@ attrinfo_delete_from_tree(backend *be, struct attrinfo *ai)
  * Called when a duplicate "index" line is encountered.
  *
  * returns 1 => original from init code, indexmask updated
- *       2 => original not from init code, warn the user
+ *         2 => original not from init code, warn the user
  *
  * Hard coded to return a 1 always...
  *
@@ -132,7 +133,11 @@ ainfo_dup(
         charray_free(a->ai_index_rules);
         a->ai_index_rules = NULL;
     }
+    /* Strip off just the old indexing types */
+    a->ai_indexmask &= ~(INDEX_PRESENCE | INDEX_EQUALITY | INDEX_SUB | INDEX_RULES);
+    /* Apply the new indexing types */
     a->ai_indexmask |= b->ai_indexmask;
+    /* Merge the index rules */
     if (b->ai_indexmask & INDEX_RULES) {
         charray_merge(&a->ai_index_rules, b->ai_index_rules, 1);
     }
