@@ -40,7 +40,7 @@ slapd_ssl_init2(PRFileDesc **fd, int startTLS)
 }
 
 void
-connection_abandon_operations(Connection *conn)
+connection_abandon_operations(Connection *conn, Operation *op2ignore)
 {
 }
 

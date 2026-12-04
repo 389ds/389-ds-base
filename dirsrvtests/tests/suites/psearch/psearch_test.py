@@ -112,6 +112,52 @@ def test_psearch_gives_back_thread_slot(topology_st, request):
     conn.unbind_s()
 
 
+def test_rebind_abandons_psearch(topology_st):
+    """Check that a bind abandons persistent searches on the connection
+
+    :id: 0eb83998-54be-4e45-9303-9884ea8dc177
+    :setup: Standalone instance
+    :steps:
+        1. Bind as Directory Manager on a new connection
+        2. Start a changes-only persistent search
+        3. Rebind the same connection anonymously
+        4. Add a group on a separate connection
+        5. Check the original persistent search for a result
+    :expectedresults:
+        1. The bind succeeds
+        2. The persistent search starts
+        3. The anonymous bind succeeds and abandons the persistent search
+        4. The group is added
+        5. No result is returned by the abandoned persistent search
+    """
+    inst = topology_st.standalone
+    conn = ldap.initialize(f"ldap://{inst.host}:{inst.port}")
+    group = None
+
+    try:
+        conn.simple_bind_s(DN_DM, PW_DM)
+        msgid = conn.search_ext(
+            DEFAULT_SUFFIX,
+            ldap.SCOPE_SUBTREE,
+            "(objectClass=*)",
+            ["dn"],
+            serverctrls=[PersistentSearchControl(changesOnly=True)],
+        )
+        time.sleep(1)
+
+        conn.simple_bind_s("", "")
+        group = Groups(inst, DEFAULT_SUFFIX).create(
+            properties={"cn": "psearch_rebind_group", "description": "test group"}
+        )
+
+        with pytest.raises(ldap.TIMEOUT):
+            conn.result4(msgid=msgid, all=0, timeout=1.0)
+    finally:
+        conn.unbind_s()
+        if group is not None:
+            group.delete()
+
+
 if __name__ == '__main__':
     # Run isolated
     # -s for DEBUG mode
