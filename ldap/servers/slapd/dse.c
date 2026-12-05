@@ -2102,6 +2102,11 @@ dse_pre_modify_plugin(Slapi_Entry *entryBefore, Slapi_Entry *entryAfter, LDAPMod
     int rc = 0;
     int i;
 
+    if (!plugin_entry_is_under_plugin_base(entryBefore) ||
+        !plugin_entry_is_under_plugin_base(entryAfter)) {
+        return 0;
+    }
+
     /*
      * Only check the mods if the plugin is enabled - no need to restart a plugin if it's not running.
      */
@@ -2140,6 +2145,11 @@ dse_modify_plugin(Slapi_Entry *pre_entry, Slapi_Entry *post_entry, char *returnt
 {
     int rc = LDAP_SUCCESS;
 
+    if (!plugin_entry_is_under_plugin_base(pre_entry) ||
+        !plugin_entry_is_under_plugin_base(post_entry)) {
+        return 0;
+    }
+
     if (slapi_entry_attr_hasvalue(pre_entry, "nsslapd-pluginEnabled", "on") &&
         slapi_entry_attr_hasvalue(post_entry, "nsslapd-pluginEnabled", "off")) {
         /*
@@ -2177,10 +2187,29 @@ dse_add_plugin(Slapi_Entry *entry, char *returntext)
 {
     int rc = LDAP_SUCCESS;
 
-    if (!slapi_entry_attr_hasvalue(entry, SLAPI_ATTR_OBJECTCLASS, "nsSlapdPlugin") ||
-        !config_get_dynamic_plugins()) {
+    if (!slapi_entry_attr_hasvalue(entry, SLAPI_ATTR_OBJECTCLASS, "nsSlapdPlugin")) {
         /*
-         * This is not a plugin, or we are not allowing dynamic updates.
+         * This is not a plugin.
+         */
+        return rc;
+    }
+
+    if (!plugin_entry_is_under_plugin_base(entry)) {
+        /*
+         * Only plugins stored under the plugin base DN are ever loaded, so
+         * refuse to create an entry that could never take effect.
+         */
+        slapi_log_err(SLAPI_LOG_ERR, "dse_add_plugin",
+                      "Plugin entry \"%s\" is not under %s - rejecting the add\n",
+                      slapi_entry_get_dn_const(entry), PLUGIN_BASE_DN);
+        PR_snprintf(returntext, SLAPI_DSE_RETURNTEXT_SIZE,
+                    "Plugin entry must be under %s.", PLUGIN_BASE_DN);
+        return -1;
+    }
+
+    if (!config_get_dynamic_plugins()) {
+        /*
+         * We are not allowing dynamic updates.
          */
         return rc;
     }
@@ -2196,6 +2225,10 @@ static int
 dse_delete_plugin(Slapi_Entry *entry, char *returntext)
 {
     int rc = LDAP_SUCCESS;
+
+    if (!plugin_entry_is_under_plugin_base(entry)) {
+        return rc;
+    }
 
     if (!slapi_entry_attr_hasvalue(entry, SLAPI_ATTR_OBJECTCLASS, "nsSlapdPlugin") ||
         slapi_entry_attr_hasvalue(entry, "nsslapd-PluginEnabled", "off") ||
@@ -2407,6 +2440,8 @@ dse_add(Slapi_PBlock *pb) /* JCM There should only be one exit point from this f
      */
     if (dse_add_plugin(e, returntext)) {
         returncode = LDAP_UNWILLING_TO_PERFORM;
+        rc = returncode;
+        e = NULL; /* caller will free upon error */
         goto done;
     }
 

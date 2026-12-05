@@ -2632,10 +2632,14 @@ init_dse_file(const char *configdir, Slapi_DN *config)
     }
     if (rc) {
         Slapi_PBlock *pb = slapi_pblock_new();
+        Slapi_DN plugins;
         int dont_write = 1;
-        dse_register_callback(pfedse, DSE_OPERATION_READ, DSE_FLAG_PREOP, config,
+        /* Scope the loader to the plugin subtree: entries elsewhere are never loaded. */
+        slapi_sdn_init_dn_byref(&plugins, PLUGIN_BASE_DN);
+        dse_register_callback(pfedse, DSE_OPERATION_READ, DSE_FLAG_PREOP, &plugins,
                               LDAP_SCOPE_SUBTREE, "(objectclass=nsslapdPlugin)",
                               load_plugin_entry, NULL, NULL);
+        slapi_sdn_done(&plugins);
         dse_register_callback(pfedse, DSE_OPERATION_READ, DSE_FLAG_PREOP, config,
                               LDAP_SCOPE_BASE, "(objectclass=*)",
                               load_config_dse, NULL, NULL);
