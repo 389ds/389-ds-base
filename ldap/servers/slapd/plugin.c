@@ -2420,6 +2420,11 @@ plugin_restart(Slapi_Entry *pentryBefore, Slapi_Entry *pentryAfter)
     char returntext[SLAPI_DSE_RETURNTEXT_SIZE];
     int rc = LDAP_SUCCESS;
 
+    if (!plugin_entry_is_under_plugin_base(pentryBefore) ||
+        !plugin_entry_is_under_plugin_base(pentryAfter)) {
+        return LDAP_SUCCESS;
+    }
+
     /*
      * We can not restart a critical plugin, but the operation should still
      * be allowed
@@ -2762,6 +2767,35 @@ plugin_load_critical(struct slapdplugin *plugin)
     }
     return 1;
 }
+
+/*
+ * Return true if the entry DN is strictly under the plugin base DN.
+ * Only such entries are loadable; the base DN itself is not a plugin.
+ */
+int
+plugin_entry_is_under_plugin_base(const Slapi_Entry *entry)
+{
+    Slapi_DN plugin_base;
+    const Slapi_DN *entry_dn;
+    int is_under_base;
+
+    if (entry == NULL) {
+        return 0;
+    }
+
+    entry_dn = slapi_entry_get_sdn_const(entry);
+    if (entry_dn == NULL) {
+        return 0;
+    }
+
+    slapi_sdn_init_dn_byref(&plugin_base, PLUGIN_BASE_DN);
+    is_under_base = slapi_sdn_issuffix(entry_dn, &plugin_base) &&
+                    slapi_sdn_compare(entry_dn, &plugin_base) != 0;
+    slapi_sdn_done(&plugin_base);
+
+    return is_under_base;
+}
+
 /***********************************
 This is the main entry point for plugin configuration.  The plugin_entry argument
 should already contain the necessary fields required to initialize the plugin and
@@ -2835,6 +2869,20 @@ plugin_setup(Slapi_Entry *plugin_entry, struct slapi_componentid *group, slapi_p
     if (!slapi_entry_get_sdn_const(plugin_entry)) {
         slapi_log_err(SLAPI_LOG_ERR, "plugin_setup", "DN is missing from the plugin.\n");
         PR_snprintf(returntext, SLAPI_DSE_RETURNTEXT_SIZE, "Plugin is missing dn.");
+        return -1;
+    }
+
+    /*
+     * This is the single authoritative check for every load path, including
+     * programmatic slapi_register_plugin() calls, so it must stay here even
+     * though the DSE callbacks and dse_add() already filter on the same DN.
+     */
+    if (!plugin_entry_is_under_plugin_base(plugin_entry)) {
+        slapi_log_err(SLAPI_LOG_ERR, "plugin_setup",
+                      "Plugin entry \"%s\" is not under %s.\n",
+                      slapi_entry_get_dn_const(plugin_entry), PLUGIN_BASE_DN);
+        PR_snprintf(returntext, SLAPI_DSE_RETURNTEXT_SIZE,
+                    "Plugin entry must be under %s.", PLUGIN_BASE_DN);
         return -1;
     }
 
@@ -3116,6 +3164,10 @@ int
 plugin_add(Slapi_Entry *entry, char *returntext, int locked)
 {
     int rc = LDAP_SUCCESS;
+
+    if (!plugin_entry_is_under_plugin_base(entry)) {
+        return LDAP_SUCCESS;
+    }
 
     if (!locked) {
         slapi_rwlock_wrlock(global_rwlock);
@@ -3490,6 +3542,10 @@ plugin_delete(Slapi_Entry *plugin_entry, char *returntext, int locked)
     int removed = PLUGIN_BUSY;
     int type = 0;
     int rc = LDAP_SUCCESS;
+
+    if (!plugin_entry_is_under_plugin_base(plugin_entry)) {
+        return LDAP_SUCCESS;
+    }
 
     /* Critical server plugins can not be disabled */
     if (plugin_is_critical(plugin_entry)) {

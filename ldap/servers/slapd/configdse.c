@@ -332,6 +332,20 @@ load_plugin_entry(Slapi_PBlock *pb __attribute__((unused)),
 {
     int retval = LDAP_SUCCESS;
 
+    if (!plugin_entry_is_under_plugin_base(e)) {
+        /*
+         * LDAP_SCOPE_SUBTREE also matches the base entry. This test
+         * is triggered only if cn=plugins,cn=config has nsSlapdPlugin
+         * objectClass, or a caller uses load_plugin_entry() directly.
+         * Ignore the entry and don't abort the startup.
+         */
+        slapi_log_err(SLAPI_LOG_WARNING, "load_plugin_entry",
+                      "Ignoring plugin entry \"%s\": it is not under %s\n",
+                      slapi_entry_get_dn_const(e), PLUGIN_BASE_DN);
+        *returncode = LDAP_SUCCESS;
+        return SLAPI_DSE_CALLBACK_OK;
+    }
+
     if (isASyntaxOrMrPluginOrPss(e)) {
         /*
          * syntax/matching/passwd storage scheme rule plugins are loaded
