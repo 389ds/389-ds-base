@@ -1058,8 +1058,11 @@ build_candidate_list(Slapi_PBlock *pb, backend *be, struct backentry *e, const c
     }
     if (0 != err && DBI_RC_NOTFOUND != err) {
         slapi_log_err(SLAPI_LOG_ERR, "build_candidate_list", "Database error %d\n", err);
-        slapi_send_ldap_result(pb, LDAP_OPERATIONS_ERROR, NULL, NULL,
-                               0, NULL);
+        /* A transient lock conflict is retryable. Tell the client that it
+         * can retry. Do not report a generic, non-retryable failure. */
+        slapi_send_ldap_result(pb,
+                               (DBI_RC_RETRY == err) ? LDAP_BUSY : LDAP_OPERATIONS_ERROR,
+                               NULL, NULL, 0, NULL);
         if (LDBM_OS_ERR_IS_DISKFULL(err))
             r = return_on_disk_full(li);
         else
@@ -1219,6 +1222,21 @@ subtree_candidates(
         *allids_before_scopingp = (NULL != candidates && ALLIDS(candidates));
     }
 
+    /* A failed index read makes the candidate list unusable. Return an
+     * empty list so no caller uses a partial result. Keep the error so
+     * build_candidate_list reports the failure. Only negative DBI_*
+     * codes are fatal. Positive values are LDAP limit results, and the
+     * search handles them as partial results. */
+    if (*err < 0 && *err != DBI_RC_NOTFOUND) {
+        slapi_log_err(SLAPI_LOG_TRACE, "subtree_candidates",
+                      "propagating candidate list error %d\n", *err);
+        idl_free(&candidates);
+        if (NULL != allids_before_scopingp) {
+            *allids_before_scopingp = 0;
+        }
+        return idl_alloc(0);
+    }
+
     has_tombstone_filter = (filter->f_flags & SLAPI_FILTER_TOMBSTONE);
     slapi_pblock_get(pb, SLAPI_REQUESTOR_ISROOT, &isroot);
     /* Check if it is for bulk import. */
@@ -1244,12 +1262,32 @@ subtree_candidates(
             *err = entryrdn_get_subordinates(be,
                                              slapi_entry_get_sdn_const(e->ep_entry),
                                              e->ep_id, &descendants, &txn, 0);
+            if (*err < 0 && *err != DBI_RC_NOTFOUND) {
+                /* A failed scoping read makes the candidate list unusable.
+                 * Drop it and keep the error. */
+                idl_free(&tmp);
+                idl_free(&descendants);
+                if (NULL != allids_before_scopingp) {
+                    *allids_before_scopingp = 0;
+                }
+                return idl_alloc(0);
+            }
             idl_insert(&descendants, e->ep_id);
             candidates = idl_intersection(be, candidates, descendants);
             idl_free(&tmp);
             idl_free(&descendants);
         } else if (!has_tombstone_filter && !is_bulk_import) {
             *err = ldbm_ancestorid_read_ext(be, &txn, e->ep_id, &descendants, allidslimit);
+            if (*err < 0 && *err != DBI_RC_NOTFOUND) {
+                /* A failed scoping read makes the candidate list unusable.
+                 * Drop it and keep the error. */
+                idl_free(&tmp);
+                idl_free(&descendants);
+                if (NULL != allids_before_scopingp) {
+                    *allids_before_scopingp = 0;
+                }
+                return idl_alloc(0);
+            }
             idl_insert(&descendants, e->ep_id);
             candidates = idl_intersection(be, candidates, descendants);
             idl_free(&tmp);
