@@ -1011,7 +1011,12 @@ ldbm_back_search(Slapi_PBlock *pb)
             if (virtual_list_view && candidates) {
                 IDList *idl = NULL;
                 Slapi_Filter *filter = NULL;
-                slapi_pblock_get(pb, SLAPI_SEARCH_FILTER, &filter);
+                /* Use the filter as the client sent it. The rewritten
+                 * filter adds internal terms. */
+                slapi_pblock_get(pb, SLAPI_SEARCH_FILTER_INTENDED, &filter);
+                if (filter == NULL) {
+                    slapi_pblock_get(pb, SLAPI_SEARCH_FILTER, &filter);
+                }
                 rc = LDAP_OPERATIONS_ERROR;
                 if (filter) {
                     rc = vlv_filter_candidates(be, pb, candidates, basesdn,
@@ -1161,7 +1166,7 @@ ldbm_back_search(Slapi_PBlock *pb)
                     back_txn txn = {NULL};
                     slapi_pblock_get(pb, SLAPI_TXN, &txn.back_txn_txn);
                     vlv_response_control.result =
-                        vlv_trim_candidates_txn(be, candidates, sort_control,
+                        vlv_trim_candidates_txn(pb, be, candidates, sort_control,
                                                 &vlv_request_control, &idl, &vlv_response_control, &txn);
                     if (vlv_response_control.result == 0) {
                         idl_free(&candidates);
@@ -1276,9 +1281,21 @@ ldbm_back_search(Slapi_PBlock *pb)
     sr->sr_candidates = candidates;
     sr->sr_virtuallistview = virtual_list_view;
 
-    /* Set the estimated search result count for simple paged results */
-    if (sr->sr_candidates && !ALLIDS(sr->sr_candidates)) {
-        estimate = IDL_NIDS(sr->sr_candidates);
+    /* Set the estimated search result count for simple paged results.
+     * The count is the size of the index candidate list, before the
+     * filter test and access control, so it can disclose entries the
+     * client is not allowed to read. Report it only for operations that
+     * are not subject to access control. */
+    {
+        int isroot = 0;
+        Operation *op = NULL;
+        slapi_pblock_get(pb, SLAPI_REQUESTOR_ISROOT, &isroot);
+        slapi_pblock_get(pb, SLAPI_OPERATION, &op);
+        if (isroot || (op != NULL && operation_is_flag_set(op, OP_FLAG_INTERNAL))) {
+            if (sr->sr_candidates && !ALLIDS(sr->sr_candidates)) {
+                estimate = IDL_NIDS(sr->sr_candidates);
+            }
+        }
     }
     slapi_pblock_set(pb, SLAPI_SEARCH_RESULT_SET_SIZE_ESTIMATE, &estimate);
 
@@ -1441,8 +1458,11 @@ build_candidate_list(Slapi_PBlock *pb, backend *be, struct backentry *e, const c
     }
     if (0 != err && DBI_RC_NOTFOUND != err) {
         slapi_log_err(SLAPI_LOG_ERR, "build_candidate_list", "Database error %d\n", err);
-        slapi_send_ldap_result(pb, LDAP_OPERATIONS_ERROR, NULL, NULL,
-                               0, NULL);
+        /* A transient lock conflict is retryable. Tell the client that it
+         * can retry. Do not report a generic, non-retryable failure. */
+        slapi_send_ldap_result(pb,
+                               (DBI_RC_RETRY == err) ? LDAP_BUSY : LDAP_OPERATIONS_ERROR,
+                               NULL, NULL, 0, NULL);
         if (LDBM_OS_ERR_IS_DISKFULL(err))
             r = return_on_disk_full(li);
         else
@@ -1678,6 +1698,21 @@ subtree_candidates(
         *allids_before_scopingp = (NULL != candidates && ALLIDS(candidates));
     }
 
+    /* A failed index read makes the candidate list unusable. Return an
+     * empty list so no caller uses a partial result. Keep the error so
+     * build_candidate_list reports the failure. Only negative DBI_*
+     * codes are fatal. Positive values are LDAP limit results, and the
+     * search handles them as partial results. */
+    if (*err < 0 && *err != DBI_RC_NOTFOUND) {
+        slapi_log_err(SLAPI_LOG_TRACE, "subtree_candidates",
+                      "propagating candidate list error %d\n", *err);
+        idl_free(&candidates);
+        if (NULL != allids_before_scopingp) {
+            *allids_before_scopingp = 0;
+        }
+        return idl_alloc(0);
+    }
+
     has_tombstone_filter = (filter->f_flags & SLAPI_FILTER_TOMBSTONE);
     slapi_pblock_get(pb, SLAPI_REQUESTOR_ISROOT, &isroot);
     /* Check if it is for bulk import. */
@@ -1723,6 +1758,16 @@ subtree_candidates(
                 clock_gettime(CLOCK_MONOTONIC, &key_stat->key_lookup_end);
                 /* records ancestorid lookups */
                 stat_add_srch_lookup(op_stat, key_stat, LDBM_ANCESTORID_STR, indextype_EQUALITY, key_value, descendants ? descendants->b_nids : 0);
+            }
+            if (*err < 0 && *err != DBI_RC_NOTFOUND) {
+                /* A failed scoping read makes the candidate list unusable.
+                 * Drop it and keep the error. */
+                idl_free(&tmp);
+                idl_free(&descendants);
+                if (NULL != allids_before_scopingp) {
+                    *allids_before_scopingp = 0;
+                }
+                return idl_alloc(0);
             }
             idl_insert(&descendants, e->ep_id);
             candidates = idl_intersection(be, candidates, descendants);

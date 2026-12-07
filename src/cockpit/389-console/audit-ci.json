@@ -1,7 +1,5 @@
 {
   "moderate": true,
   "package-manager": "auto",
-  "report": true,
-  "advisories": [],
-  "whitelist": []
+  "report": true
 }

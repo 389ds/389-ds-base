@@ -386,7 +386,7 @@ slapi_timespec_expire_check(struct timespec *expire)
     struct timespec now = {0};
     clock_gettime(CLOCK_MONOTONIC, &now);
     if (now.tv_sec > expire->tv_sec ||
-        (expire->tv_sec == now.tv_sec && now.tv_sec > expire->tv_nsec)) {
+        (expire->tv_sec == now.tv_sec && now.tv_nsec > expire->tv_nsec)) {
         return TIMER_EXPIRED;
     }
     return TIMER_CONTINUE;
