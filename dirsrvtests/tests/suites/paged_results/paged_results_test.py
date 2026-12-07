@@ -560,6 +560,139 @@ def test_search_with_timelimit(topology_st, create_user):
         del_users(users_list)
 
 
+@pytest.fixture(scope="function")
+def timelimit_users(topology_st):
+    """Users for the search base of the paged search time limit test"""
+
+    users_list = add_users(topology_st, 30, DEFAULT_SUFFIX)
+    yield users_list
+    del_users(users_list)
+
+
+@pytest.fixture(scope="function")
+def user_conns(create_user):
+    """Factory opening new connections bound as the test user.
+
+    All connections are unbound at teardown.
+    """
+
+    conns = []
+
+    def _new_conn():
+        conn = create_user.bind(TEST_USER_PWD)
+        conns.append(conn)
+        return conn
+
+    yield _new_conn
+    for conn in conns:
+        try:
+            conn.unbind_s()
+        except ldap.LDAPError:
+            # Connection may have been closed by the server (T3)
+            pass
+
+
+def _get_next_page(conn, req_ctrl, search_flt, searchreq_attrlist, timelimit):
+    """Request the next page of a simple paged search.
+
+    Return (entries, cookie). If the server closed the connection
+    (paged search time limit exceeded - T3) return (None, None).
+    """
+    try:
+        msgid = conn.search_ext(DEFAULT_SUFFIX, ldap.SCOPE_SUBTREE, search_flt,
+                                searchreq_attrlist, serverctrls=[req_ctrl],
+                                timeout=timelimit)
+        rtype, rdata, rmsgid, rctrls = conn.result3(msgid, timeout=30)
+    except (ldap.SERVER_DOWN, ldap.CONNECT_ERROR):
+        return (None, None)
+    pctrls = [c for c in rctrls
+              if c.controlType == SimplePagedResultsControl.controlType]
+    assert pctrls, "No paged results control in the response"
+    return (rdata, pctrls[0].cookie)
+
+
+def test_search_timelimit_expiration_precision(topology_st, timelimit_users, user_conns):
+    """Verify that a simple paged search expires as soon as its time
+    limit is reached (and not up to one second later)
+
+    The paged results slot expiration is checked with
+    slapi_timespec_expire_check(). When the current second equals the
+    deadline second, the nanoseconds of the current time must be compared
+    with the nanoseconds of the deadline (and not the seconds of the
+    current time with the nanoseconds of the deadline, which delays the
+    expiration up to the end of the deadline second).
+
+    :id: 2daee337-34f9-4c16-bc7b-84f97a9d9c87
+    :setup: Standalone instance, test user for binding,
+            users for the search base
+    :steps:
+        1. Bind as test user on a new connection
+        2. Get the first page of a simple paged search with a 1 second timelimit
+        3. Wait half a second less than the timelimit and get the next page
+        4. Wait 0.3 seconds more than the timelimit and get the next page
+        5. Repeat steps 1 to 4 ten times
+    :expectedresults:
+        1. Bind should be successful
+        2. Entries and a non empty cookie are returned
+        3. Entries and a non empty cookie are returned (search not expired)
+        4. The search is expired: either the connection is closed by the
+           server or no entries and an empty cookie are returned
+        5. The search is expired in every iteration
+    """
+
+    page_size = 5
+    timelimit = 1
+    # Margin after the deadline. With the wrong secs/nsecs compare, the
+    # search expires at the end of the deadline second, so for each
+    # iteration it is still alive after the margin with a ~70% probability.
+    late_margin = 0.3
+    early_margin = 0.5
+    iterations = 10
+    search_flt = r'(uid=test*)'
+    searchreq_attrlist = ['dn', 'sn']
+    not_expired = []
+
+    for ii in range(iterations):
+        log.info('Iteration %d' % ii)
+        # New connection so that the paged result slot list has a single
+        # slot (so the daemon also checks the timeout)
+        conn = user_conns()
+        req_ctrl = SimplePagedResultsControl(True, size=page_size, cookie='')
+
+        # First page: the server sets the slot deadline to now + timelimit
+        entries, cookie = _get_next_page(conn, req_ctrl, search_flt,
+                                         searchreq_attrlist, timelimit)
+        assert entries, "First page should return entries"
+        assert cookie, "First page should return a cookie"
+
+        # Before the deadline: the search must still be alive
+        # (getting the page resets the deadline)
+        time.sleep(timelimit - early_margin)
+        req_ctrl.cookie = cookie
+        entries, cookie = _get_next_page(conn, req_ctrl, search_flt,
+                                         searchreq_attrlist, timelimit)
+        assert entries, "Search expired before its time limit"
+        assert cookie, "Second page should return a cookie"
+
+        # Just after the deadline: the search must be expired
+        time.sleep(timelimit + late_margin)
+        req_ctrl.cookie = cookie
+        entries, cookie = _get_next_page(conn, req_ctrl, search_flt,
+                                         searchreq_attrlist, timelimit)
+        if entries is None:
+            log.info('Connection closed by the server: search expired')
+        elif entries or cookie:
+            log.error('Iteration %d: search not expired %.1f seconds '
+                      'after its time limit (%d entries returned)' %
+                      (ii, late_margin, len(entries)))
+            not_expired.append(ii)
+        else:
+            log.info('Empty page returned: search expired')
+
+    assert not not_expired, ("Paged search not expired after its time limit "
+                             "in iterations %s" % not_expired)
+
+
 def test_search_ip_aci(topology_st, create_user):
     """Verify that after performing multiple simple paged searches
     to completion on the suffix with IP based ACI
