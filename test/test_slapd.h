@@ -87,6 +87,7 @@ void test_hibp_concurrent_requests(void **state);
 /* plugins */
 
 void test_plugin_hello(void **state);
+void test_ldbm_restore_rollback_readonly(void **state);
 
 /* plugin-pwdstorage-pbkdf2 */
 

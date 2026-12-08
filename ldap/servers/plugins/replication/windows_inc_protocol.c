@@ -273,6 +273,7 @@ windows_inc_run(Private_Repl_Protocol *prp)
         int rc = 0;
 
         one_way = windows_private_get_one_way(prp->agmt);
+        bool sync_from_ad = one_way == ONE_WAY_SYNC_DISABLED || one_way == ONE_WAY_SYNC_FROM_AD;
         /* Take action, based on current state, and compute new state. */
         switch (current_state) {
         case STATE_START:
@@ -562,7 +563,7 @@ windows_inc_run(Private_Repl_Protocol *prp)
                 if (prp_priv->backoff)
                     backoff_delete(&prp_priv->backoff);
             } else if (event_occurred(prp, EVENT_BACKOFF_EXPIRED)) {
-                rc = windows_acquire_replica(prp, &ruv, 1 /* check RUV for incremental */);
+                rc = windows_acquire_replica(prp, &ruv, !(run_dirsync && sync_from_ad));
                 use_busy_backoff_timer = PR_FALSE;
                 if (rc == ACQUIRE_SUCCESS) {
                     next_state = STATE_SENDING_UPDATES;
@@ -757,14 +758,22 @@ windows_inc_run(Private_Repl_Protocol *prp)
                 break;
             }
 
-            if (run_dirsync && ((one_way == ONE_WAY_SYNC_DISABLED) || (one_way == ONE_WAY_SYNC_FROM_AD))) {
-                /* Don't run dirsync if we encountered
-         * an error when sending updates to AD. */
-                if (rc == UPDATE_NO_MORE_UPDATES) {
+            if (run_dirsync && sync_from_ad) {
+                if (rc != UPDATE_NO_MORE_UPDATES) {
+                    run_dirsync = PR_FALSE;
+                } else if (slapi_begin_backend_maintenance(PR_FALSE)) {
+                    /* The compact worker may stop this agreement. Leave the
+                     * cookie untouched and retry discovery after backoff. */
+                    agmt_set_last_update_status(prp->agmt, LDAP_BUSY, 0, "Inbound DirSync deferred during database compaction");
+                    rc = UPDATE_TRANSIENT_ERROR;
+                    next_state = STATE_BACKOFF_START;
+                    use_busy_backoff_timer = PR_TRUE;
+                } else {
                     windows_dirsync_inc_run(prp);
                     windows_private_save_dirsync_cookie(prp->agmt);
+                    slapi_end_backend_maintenance();
+                    run_dirsync = PR_FALSE;
                 }
-                run_dirsync = PR_FALSE;
             }
 
             agmt_set_last_update_end(prp->agmt, slapi_current_utc_time());

@@ -422,7 +422,7 @@ void
 slapi_task_inc_refcount(Slapi_Task *task)
 {
     if (task) {
-        task->task_refcount++;
+        slapi_atomic_incr_32(&task->task_refcount, __ATOMIC_RELAXED);
     }
 }
 
@@ -433,7 +433,7 @@ void
 slapi_task_dec_refcount(Slapi_Task *task)
 {
     if (task) {
-        task->task_refcount--;
+        slapi_atomic_decr_32(&task->task_refcount, __ATOMIC_RELEASE);
     }
 }
 
@@ -444,7 +444,7 @@ int
 slapi_task_get_refcount(Slapi_Task *task)
 {
     if (task) {
-        return task->task_refcount;
+        return slapi_atomic_load_32(&task->task_refcount, __ATOMIC_ACQUIRE);
     }
 
     return 0; /* return value not currently used */
@@ -2624,10 +2624,20 @@ fixup_tombstone_task_destructor(Slapi_Task *task)
                   "fixup_tombstone_task_destructor <--\n");
 }
 
+/* The engine is selected at startup. A physical MDB switch needs a stable
+ * backend list from selection until every suffix is back in service. */
+static int32_t compact_mdb;
+
+void
+slapi_task_enable_mdb_compaction(void)
+{
+    slapi_atomic_store_32(&compact_mdb, 1, __ATOMIC_RELEASE);
+}
+
 struct task_compact_data
 {
-    char *suffix;
-    PRBool justChangelog;
+    Slapi_Backend *config_be; /* frontend-internal lives until task shutdown */
+    bool just_changelog;
     Slapi_Task *task;
 };
 
@@ -2656,30 +2666,38 @@ task_compact_thread(void *arg)
     slapi_set_thread_name("compact");
     struct task_compact_data *task_data = arg;
     Slapi_Task *task = task_data->task;
-    Slapi_Backend *be = NULL;
+    int32_t rc;
     char *cookie = NULL;
-    int32_t rc = -1;
 
-    slapi_task_inc_refcount(task);
     slapi_task_begin(task, 1);
+    slapi_task_log_notice(task, "Beginning database compaction task...\n");
 
-    be = slapi_get_first_backend(&cookie);
-    while (be) {
-        if (be->be_private == 0) {
-            /* Found a non-private backend, start compacting */
-            rc = (be->be_database->plg_dbcompact)(be, task_data->justChangelog);
+    bool mdb = slapi_atomic_load_32(&compact_mdb, __ATOMIC_ACQUIRE);
+    if (mdb) {
+        rc = slapi_mdb_compaction_begin(task_data->config_be);
+        if (rc != LDAP_SUCCESS) {
+            goto done;
+        }
+    }
+    rc = LDAP_UNWILLING_TO_PERFORM;
+    for (Slapi_Backend *be = slapi_get_first_backend(&cookie); be;
+         be = slapi_get_next_backend(cookie)) {
+        if (!be->be_private && be->be_database->plg_dbcompact) {
+            rc = be->be_database->plg_dbcompact(be, task_data->just_changelog);
             break;
         }
-        be = (backend *)slapi_get_next_backend(cookie);
     }
     slapi_ch_free_string(&cookie);
-
+    if (mdb) {
+        slapi_mdb_compaction_end();
+    }
+done:
     slapi_task_finish(task, rc);
     slapi_task_dec_refcount(task);
 }
 
 /*
- * compact the BDB database
+ * Compact the database.
  *
  *  dn: cn=compact_it,cn=compact db,cn=tasks,cn=config
  *  objectclass: top
@@ -2698,22 +2716,20 @@ task_compact_db_add(Slapi_PBlock *pb,
     Slapi_Task *task = slapi_new_task(slapi_entry_get_ndn(e));
     struct task_compact_data *task_data = NULL;
     PRThread *thread = NULL;
-    PRBool just_changelog = PR_FALSE;
-    const char *justcl = NULL;
+    const char *justcl = slapi_entry_attr_get_ref(e, "justChangelog");
 
-    slapi_task_log_notice(task, "Beginning database compaction task...\n");
+    if (!task) {
+        *returncode = LDAP_UNAVAILABLE;
+        return SLAPI_DSE_CALLBACK_ERROR;
+    }
+    slapi_task_inc_refcount(task);
 
     /* Register our destructor for cleaning up our private data */
     slapi_task_set_destructor_fn(task, compact_db_task_destructor);
 
-    /* Replication changelog */
-    justcl = slapi_entry_attr_get_ref(e, "justChangelog");
-    if (justcl && strcasecmp(justcl, "yes") == 0) {
-        just_changelog = PR_TRUE;
-    }
-
     task_data = (struct task_compact_data *)slapi_ch_calloc(1, sizeof(struct task_compact_data));
-    task_data->justChangelog = just_changelog;
+    slapi_pblock_get(pb, SLAPI_BACKEND, &task_data->config_be);
+    task_data->just_changelog = justcl && strcasecmp(justcl, "yes") == 0;
     task_data->task = task;
     slapi_task_set_data(task, task_data);
 
@@ -2724,11 +2740,9 @@ task_compact_db_add(Slapi_PBlock *pb,
     if (thread == NULL) {
         slapi_log_err(SLAPI_LOG_ERR, "task_compact_db_add", "Unable to create db compact thread!\n");
         *returncode = LDAP_OPERATIONS_ERROR;
-        slapi_ch_free((void **)&task_data);
-    }
-
-    if (*returncode != LDAP_SUCCESS) {
-        slapi_task_finish(task, *returncode);
+        slapi_task_dec_refcount(task);
+        /* The task add is being rejected. Remove its callbacks and private data. */
+        destroy_task(1, task);
         return SLAPI_DSE_CALLBACK_ERROR;
     }
 

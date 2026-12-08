@@ -276,6 +276,8 @@ ldbm_instance_config_readonly_set(void *arg,
          */
         if (!(inst->inst_flags & INST_FLAG_BUSY)) {
             slapi_mtn_be_set_readonly(inst->inst_be, (int)pval);
+        } else {
+            inst->inst_flags |= INST_FLAG_READONLY_PENDING;
         }
         if ((int)pval) {
             inst->inst_flags |= INST_FLAG_READONLY;

@@ -18,52 +18,102 @@
 
 #define NO_OBJECT ((Object*)-1)
 
+/* A plain reservation only changes the mode if an administrator requested it. */
+static void
+instance_clear_busy(ldbm_instance *inst)
+{
+    PR_Lock(inst->inst_config_mutex);
+    if (inst->inst_flags & INST_FLAG_APPLYING_READONLY) {
+        PR_Unlock(inst->inst_config_mutex);
+        return;
+    }
+    while (inst->inst_flags & INST_FLAG_READONLY_PENDING) {
+        int readonly = !!(inst->inst_flags & INST_FLAG_READONLY);
+        inst->inst_flags |= INST_FLAG_APPLYING_READONLY;
+        inst->inst_flags &= ~INST_FLAG_READONLY_PENDING;
+        /* Keep the reservation while active LDAP operations drain. They may
+         * need the instance mutex, and a config change may queue a new mode. */
+        PR_Unlock(inst->inst_config_mutex);
+        slapi_mtn_be_set_readonly(inst->inst_be, readonly);
+        PR_Lock(inst->inst_config_mutex);
+    }
+    inst->inst_flags &= ~(INST_FLAG_BUSY | INST_FLAG_APPLYING_READONLY);
+    PR_Unlock(inst->inst_config_mutex);
+}
+
+/* If last is set, release only the prefix acquired before a collision. */
+void
+ldbm_release_instances(struct ldbminfo *li, Object *last)
+{
+    Object *obj = objset_first_obj(li->li_instance_set);
+    while (obj) {
+        Object *current = obj;
+        bool done = current == last;
+        /* Advance before clearing BUSY, retaining the instance during rollback. */
+        object_acquire(current);
+        obj = objset_next_obj(li->li_instance_set, current);
+        instance_clear_busy(object_get_data(current));
+        object_release(current);
+        if (done && obj) {
+            object_release(obj);
+            break;
+        }
+    }
+}
+
+int
+ldbm_reserve_instances(struct ldbminfo *li, Slapi_Task *task)
+{
+    Object *last = NULL;
+
+    for (Object *obj = objset_first_obj(li->li_instance_set); obj;
+         obj = objset_next_obj(li->li_instance_set, obj)) {
+        ldbm_instance *inst = object_get_data(obj);
+        if (instance_set_busy(inst) != 0) {
+            slapi_log_err(SLAPI_LOG_WARNING, "ldbm_reserve_instances",
+                          "'%s' is already in the middle of another task and cannot be disturbed.\n",
+                          inst->inst_name);
+            if (task) {
+                slapi_task_log_notice(task, "Backend '%s' is already in the middle of "
+                                      "another task and cannot be disturbed.", inst->inst_name);
+            }
+            if (last) {
+                ldbm_release_instances(li, last);
+            }
+            object_release(obj);
+            return LDAP_BUSY;
+        }
+        /* A busy instance stays in the set. New instances append at the end. */
+        last = obj;
+    }
+    return 0;
+}
+
 int
 ldbm_temporary_close_all_instances(Slapi_PBlock *pb)
 {
-    Object *inst_obj, *inst_obj2;
-    int32_t return_value = -1;
-    ldbm_instance *inst = NULL;
+    struct ldbminfo *li;
+    Slapi_Task *task;
+    slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &li);
+    slapi_pblock_get(pb, SLAPI_BACKEND_TASK, &task);
+    if (ldbm_reserve_instances(li, task)) {
+        return -1;
+    }
+    ldbm_close_reserved_instances(pb);
+    return 0;
+}
+
+/* The caller owns every instance and controls when they are released. */
+int
+ldbm_close_reserved_instances(Slapi_PBlock *pb)
+{
+    Object *inst_obj;
+    ldbm_instance *inst;
     struct ldbminfo *li;
     Slapi_Task *task;
 
     slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &li);
     slapi_pblock_get(pb, SLAPI_BACKEND_TASK, &task);
-
-    /* server is up -- mark all backends busy */
-    for (inst_obj = objset_first_obj(li->li_instance_set); inst_obj;
-         inst_obj = objset_next_obj(li->li_instance_set, inst_obj)) {
-        inst = (ldbm_instance *)object_get_data(inst_obj);
-
-        /* check if an import/restore is already ongoing... */
-        if (instance_set_busy(inst) != 0) {
-            slapi_log_err(SLAPI_LOG_WARNING,
-                          "ldbm_temporary_close_all_instances", "'%s' is already in the middle of "
-                                                    "another task and cannot be disturbed.\n",
-                          inst->inst_name);
-            if (task) {
-                slapi_task_log_notice(task,
-                                      "Backend '%s' is already in the middle of "
-                                      "another task and cannot be disturbed.",
-                                      inst->inst_name);
-            }
-
-            /* painfully, we have to clear the BUSY flags on the
-             * backends we'd already marked...
-             */
-            for (inst_obj2 = objset_first_obj(li->li_instance_set);
-                 inst_obj2 && (inst_obj2 != inst_obj);
-                 inst_obj2 = objset_next_obj(li->li_instance_set,
-                                             inst_obj2)) {
-                inst = (ldbm_instance *)object_get_data(inst_obj2);
-                instance_set_not_busy(inst);
-            }
-            if (inst_obj2 && inst_obj2 != inst_obj)
-                object_release(inst_obj2);
-            object_release(inst_obj);
-            goto out;
-        }
-    }
 
     /* now take down ALL BACKENDS and changelog */
     for (inst_obj = objset_first_obj(li->li_instance_set); inst_obj;
@@ -84,10 +134,7 @@ ldbm_temporary_close_all_instances(Slapi_PBlock *pb)
      * can shutdown the dblayer -- this closes all instances too.
      * Use DBLAYER_RESTORE_MODE to prevent loss of perfctr memory.
      */
-    dblayer_close(li, DBLAYER_RESTORE_MODE);
-    return_value = 0;
-out:
-    return return_value;
+    return dblayer_close(li, DBLAYER_RESTORE_MODE);
 }
 
 int
@@ -103,21 +150,11 @@ ldbm_restart_temporary_closed_instances(Slapi_PBlock *pb)
     slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &li);
     slapi_pblock_get(pb, SLAPI_BACKEND_TASK, &task);
 
-    if (0 != return_value) {
-        /*
-         * error case (607331)
-         * just to go back to the previous state if possible (preserve
-         * original error for now)
-         */
-        if ((dblayer_start(li, DBLAYER_NORMAL_MODE))) {
-            slapi_log_err(SLAPI_LOG_ERR,
-                          "ldbm_restart_temporary_closed_instances", "Unable to to start database in [%s]\n",
-                          li->li_directory);
-            if (task) {
-                slapi_task_log_notice(task, "Failed to start the database in %s",
-                                      li->li_directory);
-            }
-        }
+    return_value = dblayer_start(li, DBLAYER_NORMAL_MODE);
+    if (return_value) {
+        slapi_log_err(SLAPI_LOG_ERR, "ldbm_restart_temporary_closed_instances",
+                      "Unable to start database in [%s]\n", li->li_directory);
+        return return_value;
     }
 
     /* bring all backends and changelog back online */
@@ -127,6 +164,7 @@ ldbm_restart_temporary_closed_instances(Slapi_PBlock *pb)
         inst = (ldbm_instance *)object_get_data(inst_obj);
         ret = dblayer_instance_start(inst->inst_be, DBLAYER_NORMAL_MODE);
         if (ret != 0) {
+            return_value = ret;
             slapi_log_err(SLAPI_LOG_ERR,
                           "ldbm_restart_temporary_closed_instances", "Unable to restart '%s'\n",
                           inst->inst_name);
@@ -135,10 +173,9 @@ ldbm_restart_temporary_closed_instances(Slapi_PBlock *pb)
             }
         } else {
             slapi_mtn_be_enable(inst->inst_be);
-            instance_set_not_busy(inst);
+            instance_clear_busy(inst);
         }
     }
-    return_value = 0;
     return return_value;
 }
 
@@ -159,7 +196,7 @@ ldbm_back_archive2ldbm(Slapi_PBlock *pb)
     slapi_pblock_get(pb, SLAPI_SEQ_VAL, &rawdirectory);
     slapi_pblock_get(pb, SLAPI_BACKEND_TASK, &task);
     slapi_pblock_get(pb, SLAPI_TASK_FLAGS, &task_flags);
-    li->li_flags = run_from_cmdline = (task_flags & SLAPI_TASK_RUNNING_FROM_COMMANDLINE);
+    run_from_cmdline = task_flags & SLAPI_TASK_RUNNING_FROM_COMMANDLINE;
 
     if (!rawdirectory || !*rawdirectory) {
         slapi_log_err(SLAPI_LOG_ERR, "ldbm_back_archive2ldbm", "No archive name\n");
@@ -176,6 +213,7 @@ ldbm_back_archive2ldbm(Slapi_PBlock *pb)
 
     /* No ldbm be's exist until we process the config information. */
     if (run_from_cmdline) {
+        li->li_flags |= SLAPI_TASK_RUNNING_FROM_COMMANDLINE;
         mapping_tree_init();
 
         if (dblayer_setup(li)) {
@@ -193,6 +231,10 @@ ldbm_back_archive2ldbm(Slapi_PBlock *pb)
         }
     }
     if (!run_from_cmdline) {
+        if (slapi_begin_backend_maintenance(PR_FALSE)) {
+            slapi_ch_free_string(&directory);
+            return LDAP_BUSY;
+        }
         return_value = ldbm_temporary_close_all_instances(pb);
         if (0 != return_value) {
             goto out;
@@ -257,6 +299,9 @@ ldbm_back_archive2ldbm(Slapi_PBlock *pb)
     }
 
 out:
+    if (!run_from_cmdline) {
+        slapi_end_backend_maintenance();
+    }
     if (priv && run_from_cmdline && (0 == return_value)) {
         priv->dblayer_restore_file_update_fn(li, directory);
     }
@@ -281,7 +326,7 @@ ldbm_back_ldbm2archive(Slapi_PBlock *pb)
     slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &li);
     slapi_pblock_get(pb, SLAPI_SEQ_VAL, &rawdirectory);
     slapi_pblock_get(pb, SLAPI_TASK_FLAGS, &task_flags);
-    li->li_flags = run_from_cmdline = (task_flags & SLAPI_TASK_RUNNING_FROM_COMMANDLINE);
+    run_from_cmdline = task_flags & SLAPI_TASK_RUNNING_FROM_COMMANDLINE;
 
     slapi_pblock_get(pb, SLAPI_BACKEND_TASK, &task);
 
@@ -290,8 +335,13 @@ ldbm_back_ldbm2archive(Slapi_PBlock *pb)
         return -1;
     }
 
+    if (!run_from_cmdline && slapi_begin_backend_maintenance(PR_FALSE)) {
+        return LDAP_BUSY;
+    }
+
     /* start the database code up, do not attempt to perform recovery */
     if (run_from_cmdline) {
+        li->li_flags |= SLAPI_TASK_RUNNING_FROM_COMMANDLINE;
         /* No ldbm be's exist until we process the config information. */
 
     /* copied here, need better solution */
@@ -483,6 +533,9 @@ err:
         }
     }
 out:
+    if (!run_from_cmdline) {
+        slapi_end_backend_maintenance();
+    }
     /* close the database down again */
     if (run_from_cmdline &&
         0 != dblayer_close(li, DBLAYER_ARCHIVE_MODE | DBLAYER_NO_DBTHREADS_MODE)) {

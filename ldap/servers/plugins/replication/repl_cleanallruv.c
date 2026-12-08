@@ -758,6 +758,9 @@ delete_aborted_rid(Replica *r, ReplicaId rid, char *repl_root, char *certify_all
         PR_Unlock(abort_rid_lock);
     } else {
         /* only remove the config, leave the in-memory rid */
+        if (slapi_begin_backend_maintenance(PR_TRUE)) {
+            return;
+        }
         dn = replica_get_dn(r);
         data = PR_smprintf("%d:%s:%s:%d",
                            (int)rid, repl_root, certify_all,
@@ -785,6 +788,7 @@ delete_aborted_rid(Replica *r, ReplicaId rid, char *repl_root, char *certify_all
         slapi_pblock_destroy(pb);
         slapi_ch_free_string(&dn);
         slapi_ch_free_string(&data);
+        slapi_end_backend_maintenance();
     }
 }
 
@@ -956,6 +960,11 @@ replica_cleanall_ruv_abort(Slapi_PBlock *pb __attribute__((unused)),
     char *ridstr = NULL;
     int rc = SLAPI_DSE_CALLBACK_OK;
 
+    if (slapi_begin_backend_maintenance(PR_FALSE)) {
+        *returncode = LDAP_BUSY;
+        return SLAPI_DSE_CALLBACK_ERROR;
+    }
+
     /* allocate new task now */
     task = slapi_new_task(slapi_entry_get_ndn(e));
 
@@ -1106,6 +1115,7 @@ replica_cleanall_ruv_abort(Slapi_PBlock *pb __attribute__((unused)),
     }
 
 out:
+    slapi_end_backend_maintenance();
     slapi_ch_free_string(&ridstr);
     slapi_sdn_free(&sdn);
 
@@ -2114,7 +2124,13 @@ replica_cleanallruv_thread(void *arg)
         slapi_task_inc_refcount(data->task);
         slapi_log_err(SLAPI_LOG_PLUGIN, repl_plugin_name,
                       "replica_cleanallruv_thread --> refcount incremented (%d).\n",
-                      data->task->task_refcount);
+                      slapi_task_get_refcount(data->task));
+    }
+    /* Cleaning an origin changes its live RUV, tombstone and changelog in
+     * separate steps. An overlapping compact task retries after cleanup. */
+    if (slapi_begin_backend_maintenance(PR_TRUE)) {
+        rc = LDAP_BUSY;
+        goto free_task;
     }
     /*
      *  Initialize our settings
@@ -2398,6 +2414,8 @@ done:
             remove_cleaned_rid(data->rid);
         }
     }
+    slapi_end_backend_maintenance();
+free_task:
     if (data->task) {
         slapi_task_dec_refcount(data->task);
         slapi_task_finish(data->task, rc);

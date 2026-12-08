@@ -2238,9 +2238,35 @@ slapi_mapping_tree_select(Slapi_PBlock *pb, Slapi_Backend **be, Slapi_Entry **re
      * fail if the backend is read-only,
      * or if the whole server is readonly AND backend is public (!private)
      */
+    bool checkpoint = false;
+    if (ret == LDAP_SUCCESS && *be && op_type != SLAPI_OPERATION_SEARCH &&
+        op_type != SLAPI_OPERATION_COMPARE && op_type != SLAPI_OPERATION_BIND &&
+        op_type != SLAPI_OPERATION_UNBIND) {
+        PRThread *owner = slapi_mdb_compaction_owner();
+        if (owner && !(*be)->be_private && (*be)->be_database->plg_dbcompact) {
+            checkpoint = owner == PR_GetCurrentThread() && op_type == SLAPI_OPERATION_MODIFY &&
+                         operation_is_flag_set(op, OP_FLAG_REPL_RUV);
+            if (!checkpoint) {
+                slapi_create_errormsg(errorbuf, ebuflen, "Database compaction in progress");
+                slapi_be_Unlock(*be);
+                *be = NULL;
+                if (operation_is_flag_set(op, OP_FLAG_REPLICATED) &&
+                    !operation_is_flag_set(op, OP_FLAG_INTERNAL)) {
+                    /* This rejection can precede the replication postop hook.
+                     * End the session before a later update advances its RUV. */
+                    Slapi_Connection *conn = NULL;
+                    slapi_pblock_get(pb, SLAPI_CONNECTION, &conn);
+                    if (conn) {
+                        slapi_disconnect_server(conn);
+                    }
+                }
+                return LDAP_BUSY;
+            }
+        }
+    }
     if ((ret == LDAP_SUCCESS) && *be && !be_isdeleted(*be) &&
         ((*be)->be_readonly || slapi_config_get_readonly()) &&
-        is_rejected_op(op, *be)) {
+        !checkpoint && is_rejected_op(op, *be)) {
             if (errorbuf) {
                 PL_strncpyz(errorbuf, slapi_config_get_readonly() ? "Server is read-only" : "database is read-only", ebuflen);
             }

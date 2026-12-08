@@ -1349,6 +1349,7 @@ libback_ldbm_la_SOURCES = ldap/servers/slapd/back-ldbm/ancestorid.c \
 	ldap/servers/slapd/back-ldbm/vlv_srch.c \
 	ldap/servers/slapd/back-ldbm/db-mdb/mdb_config.c \
 	ldap/servers/slapd/back-ldbm/db-mdb/mdb_debug.c \
+	ldap/servers/slapd/back-ldbm/db-mdb/mdb_compact.c \
 	ldap/servers/slapd/back-ldbm/db-mdb/mdb_instance.c \
 	ldap/servers/slapd/back-ldbm/db-mdb/mdb_instance_config.c \
 	ldap/servers/slapd/back-ldbm/db-mdb/mdb_verify.c \
@@ -2025,10 +2026,12 @@ test_slapd_SOURCES = test/main.c \
 	test/libslapd/haproxy/parse.c \
 	test/libslapd/csngen/clock_error.c \
 	test/plugins/test.c \
+	test/plugins/ldbm/restore.c \
 	test/plugins/pwdstorage/pbkdf2.c
 
 # We need to link a lot of plugins for this test.
 test_slapd_LDADD =	libslapd.la \
+					libback-ldbm.la \
 					libpwdstorage-plugin.la \
 					$(NSS_LINK) $(NSPR_LINK)
 test_slapd_LDFLAGS = $(AM_CPPFLAGS) $(CMOCKA_LINKS)

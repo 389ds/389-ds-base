@@ -1701,7 +1701,9 @@ fail:
         }
     }
     PR_Lock(job->inst->inst_config_mutex);
-    job->inst->inst_flags &= ~INST_FLAG_BUSY;
+    if (!(job->inst->inst_flags & INST_FLAG_APPLYING_READONLY)) {
+        job->inst->inst_flags &= ~INST_FLAG_BUSY;
+    }
     PR_Unlock(job->inst->inst_config_mutex);
     dbmdb_import_free_job(job);
     FREE(job);

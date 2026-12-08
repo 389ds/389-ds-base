@@ -149,6 +149,17 @@ replica_new(const Slapi_DN *root)
 }
 
 static void
+replica_save_state_event(time_t when, void *arg)
+{
+    /* Snapshot and persist under one admission. A queued save must not
+     * overwrite the task's final checkpoint after the switch. */
+    if (slapi_begin_backend_maintenance(PR_FALSE) == 0) {
+        replica_update_state(when, arg);
+        slapi_end_backend_maintenance();
+    }
+}
+
+static void
 reset_keepalive_timer(Replica *r)
 {
     if (r->repl_eqcxt_ka_update != NULL) {
@@ -270,7 +281,7 @@ replica_new_from_entry(Slapi_Entry *e, char *errortext, PRBool is_add_operation,
     /* ONREPL - the state update can occur before the entry is added to the DIT.
        In that case the updated would fail but nothing bad would happen. The next
        scheduled update would save the state */
-    r->repl_eqcxt_rs = slapi_eq_repeat_rel(replica_update_state, r->repl_name,
+    r->repl_eqcxt_rs = slapi_eq_repeat_rel(replica_save_state_event, r->repl_name,
                                            slapi_current_rel_time_t() + START_UPDATE_DELAY,
                                            RUV_SAVE_INTERVAL);
 
@@ -623,6 +634,13 @@ replica_get_exclusive_access(Replica *r, PRBool *isInc, uint64_t connid, int opi
     PR_ASSERT(r);
 
     replica_lock(r->repl_lock);
+    /* Pair with the checkpoint's REPLICA_IN_USE check under this lock.
+     * A network session already owns the replica, or it will see the
+     * published maintenance owner before changing its state. */
+    if ((connid || opid) && slapi_mdb_compaction_busy()) {
+        replica_unlock(r->repl_lock);
+        return PR_FALSE;
+    }
     if (r->repl_state_flags & REPLICA_IN_USE) {
         if (isInc)
             *isInc = (r->repl_state_flags & REPLICA_INCREMENTAL_IN_PROGRESS);
@@ -1581,7 +1599,7 @@ replica_set_enabled(Replica *r, PRBool enable)
     if (enable) {
         if (r->repl_eqcxt_rs == NULL) /* event is not already registered */
         {
-            r->repl_eqcxt_rs = slapi_eq_repeat_rel(replica_update_state, r->repl_name,
+            r->repl_eqcxt_rs = slapi_eq_repeat_rel(replica_save_state_event, r->repl_name,
                                                    slapi_current_rel_time_t() + START_UPDATE_DELAY,
                                                    RUV_SAVE_INTERVAL);
 
@@ -2282,6 +2300,12 @@ replica_check_for_tasks(time_t when __attribute__((unused)), void *arg)
         /* If db2ldif is being run, do not check if there are incomplete tasks */
         return;
     }
+    /* This one-shot event re-creates persisted tasks. Wait here, before the
+     * task-add callbacks, so a compact cannot discard their only retry. */
+    if (slapi_begin_backend_maintenance(PR_TRUE)) {
+        slapi_entry_free(e);
+        return;
+    }
     /*
      *  check if we are in the middle of a CLEANALLRUV task,
      *  if so set the cleaned rid, and fire off the thread
@@ -2498,6 +2522,7 @@ replica_check_for_tasks(time_t when __attribute__((unused)), void *arg)
         slapi_ch_array_free(clean_vals);
     }
     slapi_entry_free(e);
+    slapi_end_backend_maintenance();
 }
 
 /* This function updates the entry to contain information generated
@@ -2957,8 +2982,8 @@ replica_update_state(time_t when __attribute__((unused)), void *arg)
 
 }
 
-int
-replica_write_ruv(Replica *r)
+static int
+replica_write_ruv_ext(Replica *r, PRBool create_if_missing)
 {
     int rc = LDAP_SUCCESS;
     Slapi_Mod smod, rmod;
@@ -3001,21 +3026,16 @@ replica_write_ruv(Replica *r)
     slapi_modify_internal_pb(pb);
     slapi_pblock_get(pb, SLAPI_PLUGIN_INTOP_RESULT, &rc);
 
-    /* ruv does not exist - create one */
-    replica_lock(r->repl_lock);
-
-    if (rc == LDAP_NO_SUCH_OBJECT) {
-        /* this includes an internal operation - but since this only happens
-           during server startup - its ok that we have lock around it */
+    if (rc == LDAP_NO_SUCH_OBJECT && create_if_missing) {
+        replica_lock(r->repl_lock);
         rc = _replica_configure_ruv(r, PR_TRUE);
-    } else if (rc != LDAP_SUCCESS) { /* error */
+        replica_unlock(r->repl_lock);
+    } else if (rc != LDAP_SUCCESS) {
         slapi_log_err(SLAPI_LOG_REPL, repl_plugin_name,
                       "replica_write_ruv - Failed to update RUV tombstone for %s; "
                       "LDAP error - %d\n",
                       slapi_sdn_get_dn(r->repl_root), rc);
     }
-
-    replica_unlock(r->repl_lock);
 
     slapi_mod_done(&smod);
     slapi_mod_done(&rmod);
@@ -3025,6 +3045,54 @@ replica_write_ruv(Replica *r)
     return rc;
 }
 
+
+int
+replica_write_ruv(Replica *r)
+{
+    return replica_write_ruv_ext(r, PR_TRUE);
+}
+
+int
+replica_checkpoint_ruv(const char *root)
+{
+    if (!root) {
+        return LDAP_OPERATIONS_ERROR;
+    }
+    Slapi_DN *suffix = slapi_sdn_new_dn_byref(root);
+    Replica *r = replica_get_replica_from_dn(suffix);
+    int rc = LDAP_OPERATIONS_ERROR;
+
+    /* Lookup can return a parent replica for a missing mapping node. */
+    bool exact = r && slapi_sdn_compare(suffix, replica_get_root(r)) == 0;
+    slapi_sdn_free(&suffix);
+    if (!exact) {
+        slapi_log_err(SLAPI_LOG_ERR, repl_plugin_name,
+                      "replica_checkpoint_ruv - No active replica for %s\n", root);
+        return rc;
+    }
+
+    /* The caller has reserved every instance and drained updates. The
+     * configuration gate also excludes queued state saves and replication
+     * maintenance until the compact file is installed. */
+    replica_lock(r->repl_lock);
+    if (r->repl_ruv && !(r->repl_state_flags & (REPLICA_IN_USE | REPLICA_AGREEMENTS_DISABLED))) {
+        rc = LDAP_SUCCESS;
+    } else if (r->repl_ruv) {
+        rc = LDAP_BUSY;
+    }
+    replica_unlock(r->repl_lock);
+
+    if (rc == LDAP_SUCCESS) {
+        /* A missing tombstone is an error here. Startup recovery can replace
+         * the live RUV and must never run as a side effect of compaction. */
+        rc = replica_write_ruv_ext(r, PR_FALSE);
+    }
+    if (rc != LDAP_SUCCESS) {
+        slapi_log_err(SLAPI_LOG_ERR, repl_plugin_name,
+                      "replica_checkpoint_ruv - Failed to save RUV for %s (%d)\n", root, rc);
+    }
+    return rc;
+}
 
 /* This routine figures out if an operation is for a replicated area and if so,
  * pulls out the operation CSN and returns it through the smods parameter.

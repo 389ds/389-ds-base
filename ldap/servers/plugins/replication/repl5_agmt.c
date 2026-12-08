@@ -2552,8 +2552,9 @@ agmt_replica_init_done(const Repl_Agmt *agmt)
     mod.mod_type = (char *)type_nsds5ReplicaInitialize;
     mod.mod_bvalues = NULL;
 
-    slapi_modify_internal_set_pb_ext(pb, agmt->dn, mods, NULL /* controls */,
-                                     NULL /* uniqueid */, repl_get_plugin_identity(PLUGIN_MULTISUPPLIER_REPLICATION), 0 /* flags */);
+    slapi_modify_internal_set_pb_ext(pb, agmt->dn, mods, NULL, NULL,
+                                     repl_get_plugin_identity(PLUGIN_MULTISUPPLIER_REPLICATION),
+                                     OP_FLAG_REPL_REFRESH_DONE);
     slapi_modify_internal_pb(pb);
 
     slapi_pblock_get(pb, SLAPI_PLUGIN_INTOP_RESULT, &rc);

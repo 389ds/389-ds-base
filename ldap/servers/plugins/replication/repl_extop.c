@@ -1435,6 +1435,7 @@ multisupplier_extop_EndNSDS50ReplicationRequest(Slapi_PBlock *pb)
     consumer_connection_extension *connext = NULL;
     PRUint64 connid = 0;
     int opid = -1;
+    PRBool finishing_update = PR_FALSE;
 
     if (!check_replica_acquired(pb)) {
         /* At this point we do not know the authentication status
@@ -1475,6 +1476,13 @@ multisupplier_extop_EndNSDS50ReplicationRequest(Slapi_PBlock *pb)
 
             /* if this is total protocol we need to install suppliers ruv for the replica */
             if (connext->repl_protocol_version == REPL_PROTOCOL_50_TOTALUPDATE) {
+                /* Bulk import can release the replica and instance before we
+                 * install the supplier RUV. Cover that interval as well. */
+                if (slapi_begin_backend_maintenance(PR_TRUE)) {
+                    response = NSDS50_REPL_REPLICA_BUSY;
+                    goto send_response;
+                }
+                finishing_update = PR_TRUE;
                 /* We no longer need to refer all operations...
                  * and update the referrals on the mapping tree node
                  */
@@ -1559,6 +1567,9 @@ multisupplier_extop_EndNSDS50ReplicationRequest(Slapi_PBlock *pb)
         }
     }
 send_response:
+    if (finishing_update) {
+        slapi_end_backend_maintenance();
+    }
     /* connext (release our hold on it at least) */
     if (NULL != connext) {
         /* don't free it, just let go of it */
@@ -1683,6 +1694,10 @@ multisupplier_extop_abort_cleanruv(Slapi_PBlock *pb)
                                                        "Abort CleanAllRUV Task - Failed to decode payload.  Aborting ext op\n");
         return LDAP_OPERATIONS_ERROR;
     }
+    if (slapi_begin_backend_maintenance(PR_FALSE)) {
+        slapi_ch_free_string(&payload);
+        return LDAP_BUSY;
+    }
     rid = atoi(ldap_utf8strtok_r(payload, ":", &iter));
     repl_root = ldap_utf8strtok_r(iter, ":", &iter);
     certify_all = ldap_utf8strtok_r(iter, ":", &iter);
@@ -1751,6 +1766,7 @@ multisupplier_extop_abort_cleanruv(Slapi_PBlock *pb)
     }
 
 out:
+    slapi_end_backend_maintenance();
     slapi_ch_free_string(&payload);
 
     return rc;
@@ -1883,6 +1899,11 @@ multisupplier_extop_cleanruv(Slapi_PBlock *pb)
         Object *ruv_obj;
         const RUV *ruv;
 
+        /* Keep the RUV in use by this consumer for the whole cleanup. */
+        if (slapi_begin_backend_maintenance(PR_TRUE)) {
+            rc = LDAP_BUSY;
+            goto free_and_return;
+        }
         ruv_obj = replica_get_ruv(replica);
         ruv = object_get_data(ruv_obj);
 
@@ -1911,6 +1932,7 @@ multisupplier_extop_cleanruv(Slapi_PBlock *pb)
          *  Clean the ruv
          */
         replica_execute_cleanruv_task_ext(replica, rid);
+        slapi_end_backend_maintenance();
 
         /* free everything */
         object_release(ruv_obj);

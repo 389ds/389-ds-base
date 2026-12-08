@@ -519,14 +519,12 @@ void vlv_rebuild_scope_filter(backend *be);
 /*
  * archive.c
  */
+int ldbm_reserve_instances(struct ldbminfo *li, Slapi_Task *task);
+void ldbm_release_instances(struct ldbminfo *li, Object *last);
 int ldbm_temporary_close_all_instances(Slapi_PBlock *pb);
+int ldbm_close_reserved_instances(Slapi_PBlock *pb);
 int ldbm_restart_temporary_closed_instances(Slapi_PBlock *pb);
 
-/*
- * archive.c
- */
-int ldbm_temporary_close_all_instances(Slapi_PBlock *pb);
-int ldbm_restart_temporary_closed_instances(Slapi_PBlock *pb);
 /*
  * Indexfile.c
  */
