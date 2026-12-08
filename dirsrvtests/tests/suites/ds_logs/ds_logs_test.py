@@ -22,6 +22,7 @@ from lib389._mapped_object import DSLdapObject
 from test389.topologies import topology_st
 from lib389.plugins import AutoMembershipPlugin, ReferentialIntegrityPlugin, AutoMembershipDefinitions, MemberOfPlugin
 from lib389.idm.user import UserAccounts, UserAccount
+from lib389.referral import Referral
 from lib389.idm.group import Groups
 from lib389.idm.organizationalunit import OrganizationalUnits
 from lib389._constants import DEFAULT_SUFFIX, DN_DM, LOG_ACCESS_LEVEL, PASSWORD, ErrorLog
@@ -1631,8 +1632,10 @@ def test_referral_check(topology_st, request):
     assert topology_st.standalone.ds_error_log.match('.*slapd_daemon - New referral entries are detected under %s.*' % DEFAULT_SUFFIX)
     assert not topology_st.standalone.ds_error_log.match('.*slapd_daemon - No more referral entry under %s' % DEFAULT_SUFFIX)
 
-    # Step 7 Delete the referral entry
-    referral.delete()
+    # Step 7 Delete the referral entry (ManageDSAIT; plain modify/delete get LDAP 10)
+    referral_manage = Referral(inst, REFERRAL_DN)
+    referral_manage.remove_all("ref")
+    referral_manage.delete()
 
     # Step 8 Check that the server detected the deletion of the referral
     time.sleep(REFERRAL_CHECK + 1)
@@ -1642,8 +1645,11 @@ def test_referral_check(topology_st, request):
         log.info('Deleting user/referral')
         try:
             user.delete()
-            referral.delete()
-        except:
+        except ldap.LDAPError:
+            pass
+        try:
+            Referral(inst, REFERRAL_DN).delete()
+        except ldap.LDAPError:
             pass
 
     request.addfinalizer(fin)
