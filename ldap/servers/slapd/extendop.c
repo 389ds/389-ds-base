@@ -87,24 +87,9 @@ extop_handle_import_start(Slapi_PBlock *pb, char *extoid __attribute__((unused))
         /* Access Control Check to see if the client is
          *  allowed to use task import
          */
-        char *dummyAttr = "dummy#attr";
-        char *dummyAttrs[2] = {NULL, NULL};
-        int rc = 0;
-        char dn[128];
-        Slapi_Entry *feature;
+        int rc;
 
-        /* slapi_str2entry modify its dn parameter so we must copy
-         * this string each time we call it !
-         */
-        /* This dn is no need to be normalized. */
-        PR_snprintf(dn, sizeof(dn), "dn: oid=%s,cn=features,cn=config",
-                    EXTOP_BULK_IMPORT_START_OID);
-
-        dummyAttrs[0] = dummyAttr;
-        feature = slapi_str2entry(dn, 0);
-        rc = plugin_call_acl_plugin(pb, feature, dummyAttrs, NULL,
-                                    SLAPI_ACL_WRITE, ACLPLUGIN_ACCESS_DEFAULT, NULL);
-        slapi_entry_free(feature);
+        rc = slapi_check_feature_access(pb, EXTOP_BULK_IMPORT_START_OID, SLAPI_ACL_WRITE);
         if (rc != LDAP_SUCCESS) {
             /* Client isn't allowed to do this. */
             send_ldap_result(pb, rc, NULL, NULL, 0, NULL);
