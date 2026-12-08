@@ -261,7 +261,10 @@ def dbgen_users(instance, number, ldif_file, suffix, generic=False, entry_name="
                 first = random.choice(givennames)
                 last = random.choice(familynames)
                 uid = "%s%s%s" % (first[0], last, i)
-                cn = f"{first} {last}"
+                # When "cn" is used as the RDN, include the index so repeated
+                # random first/last name pairs do not produce duplicate DNs
+                # (which would be skipped/rejected on import).
+                cn = f"{first} {last} {i}" if rdnCN else f"{first} {last}"
             # How do we subscript from a generator?
             initials = "%s. %s" % (first[0], last[0])
             l = random.choice(DBGEN_LOCATIONS)
