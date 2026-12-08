@@ -13,7 +13,7 @@ import time
 import datetime
 from lib389.utils import get_default_db_lib
 from lib389.tasks import DBCompactTask
-from lib389.backend import DatabaseConfig
+from lib389.backend import Backends, DatabaseConfig
 from lib389._mapped_object import DSLdapObject
 from test389.topologies import topology_m1 as topo
 from lib389.utils import ldap, ds_is_older
@@ -97,6 +97,29 @@ def test_compact_db_task(topo):
         assert inst.searchErrorsLog("Compacting DB") == False
         assert inst.searchErrorsLog("Compacting Replication Changelog")
     inst.deleteErrorLogs(restart=False)
+
+
+def test_compact_after_index_delete(topo):
+    """Deleting an index online releases the config backend for compaction.
+
+    :id: 47fe1e2b-7218-4db5-8ee5-4ebe80d9dda5
+    :setup: Supplier instance
+    :steps:
+        1. Create and delete a non-system index online.
+        2. Run two compact tasks without restarting the server.
+    :expectedresults:
+        1. The index is deleted.
+        2. Both tasks succeed without a lingering config backend lock.
+    """
+    inst = topo.ms['supplier1']
+    indexes = Backends(inst).get(DEFAULT_SUFFIX).get_indexes()
+    index = indexes.create(properties={'cn': 'carLicense', 'nsSystemIndex': 'false', 'nsIndexType': 'eq'})
+    index.delete()
+    for _ in range(2):
+        task = DBCompactTask(inst)
+        task.create()
+        task.wait(timeout=120)
+        assert task.get_exit_code() == 0
 
 
 @pytest.mark.skipif(get_default_db_lib() == "mdb", reason="Not supported over mdb")

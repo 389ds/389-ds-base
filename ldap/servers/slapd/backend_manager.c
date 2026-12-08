@@ -25,6 +25,98 @@ static int nbackends = 0;
 static Slapi_Backend **backends = NULL;
 static size_t maxbackends = 0;
 
+/* Maintenance workers which can change the replica or replace its database
+ * hold this gate for their local update. Compaction takes it exclusively. */
+static pthread_rwlock_t maintenance_lock = PTHREAD_RWLOCK_INITIALIZER;
+static PRThread *compact_owner;
+
+PRThread *
+slapi_mdb_compaction_owner(void)
+{
+    return __atomic_load_n(&compact_owner, __ATOMIC_ACQUIRE);
+}
+
+int
+slapi_begin_backend_maintenance(PRBool wait)
+{
+    return wait ? pthread_rwlock_rdlock(&maintenance_lock) :
+                  pthread_rwlock_tryrdlock(&maintenance_lock);
+}
+
+void
+slapi_end_backend_maintenance(void)
+{
+    pthread_rwlock_unlock(&maintenance_lock);
+}
+
+/* The frontend-internal backend is locked by every cn=config mutation through
+ * its last callback. With it held, the public backend list is stable. Drain
+ * all compactable backends together so an admitted operation can finish its
+ * nested writes, including writes to another suffix. Never wait for a backend
+ * while holding another: a plugin may already hold them in the opposite order. */
+static bool
+try_begin_mdb_compaction(Slapi_Backend *config_be)
+{
+    size_t i;
+
+    if (pthread_rwlock_trywrlock(config_be->be_lock)) {
+        return false;
+    }
+    if (pthread_rwlock_trywrlock(&maintenance_lock)) {
+        slapi_be_Unlock(config_be);
+        return false;
+    }
+
+    for (i = 0; i < maxbackends; i++) {
+        Slapi_Backend *be = backends[i];
+        if (be && !be->be_private && be->be_database->plg_dbcompact &&
+            pthread_rwlock_trywrlock(be->be_lock)) {
+            break;
+        }
+    }
+    bool drained = i == maxbackends;
+    if (drained) {
+        __atomic_store_n(&compact_owner, PR_GetCurrentThread(), __ATOMIC_RELEASE);
+    }
+    while (i > 0) {
+        Slapi_Backend *be = backends[--i];
+        if (be && !be->be_private && be->be_database->plg_dbcompact) {
+            slapi_be_Unlock(be);
+        }
+    }
+    if (!drained) {
+        slapi_end_backend_maintenance();
+    }
+    slapi_be_Unlock(config_be);
+    return drained;
+}
+
+int
+slapi_mdb_compaction_begin(Slapi_Backend *config_be)
+{
+    if (!config_be) {
+        return LDAP_OPERATIONS_ERROR;
+    }
+    /* Let short LDAP operations finish without holding any lock between tries. */
+    for (int i = 0; i < 100 && !slapi_is_shutting_down(); i++) {
+        if (slapi_mdb_compaction_busy()) {
+            break;
+        }
+        if (try_begin_mdb_compaction(config_be)) {
+            return LDAP_SUCCESS;
+        }
+        DS_Sleep(PR_MillisecondsToInterval(10));
+    }
+    return LDAP_BUSY;
+}
+
+void
+slapi_mdb_compaction_end(void)
+{
+    __atomic_store_n(&compact_owner, NULL, __ATOMIC_RELEASE);
+    slapi_end_backend_maintenance();
+}
+
 Slapi_Backend *
 slapi_be_new(const char *type, const char *name, int isprivate, int logchanges)
 {

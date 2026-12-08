@@ -213,6 +213,10 @@ ldbm_instance_index_config_delete_callback(Slapi_PBlock *pb,
         goto bail;
     }
 
+    if (be) {
+        slapi_be_Unlock(be);
+    }
+
     while (is_instance_busy(inst)) {
         /* Wait for import/indexing job to complete */
         DS_Sleep(PR_SecondsToInterval(1));

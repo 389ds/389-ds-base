@@ -4448,6 +4448,8 @@ dbmdb_free_import_ctx(ImportJob *job)
     pthread_mutex_lock(get_import_ctx_mutex());
     ctx = job->writer_ctx;
     job->writer_ctx = NULL;
+    /* A late cancellation can still walk this list in import_abort_all. */
+    job->worker_list = NULL;
     pthread_mutex_unlock(get_import_ctx_mutex());
     if (ctx) {
         pthread_mutex_destroy(&ctx->workerq.mutex);

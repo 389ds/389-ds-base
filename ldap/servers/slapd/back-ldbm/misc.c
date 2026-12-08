@@ -198,6 +198,7 @@ instance_set_busy(ldbm_instance *inst)
         return -1;
     }
 
+    inst->inst_flags &= ~INST_FLAG_READONLY_PENDING;
     inst->inst_flags |= INST_FLAG_BUSY;
     PR_Unlock(inst->inst_config_mutex);
     return 0;
@@ -238,7 +239,11 @@ instance_set_not_busy(ldbm_instance *inst)
     int readonly;
 
     PR_Lock(inst->inst_config_mutex);
-    inst->inst_flags &= ~INST_FLAG_BUSY;
+    if (inst->inst_flags & INST_FLAG_APPLYING_READONLY) {
+        PR_Unlock(inst->inst_config_mutex);
+        return;
+    }
+    inst->inst_flags &= ~(INST_FLAG_BUSY | INST_FLAG_READONLY_PENDING);
     /* set backend readonly flag to match instance flags again
      * (sometimes the instance changes the readonly status when it's busy)
      */
