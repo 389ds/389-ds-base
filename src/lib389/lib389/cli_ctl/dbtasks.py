@@ -13,7 +13,7 @@ import re
 import signal
 import subprocess
 from enum import Enum
-from lib389._constants import TaskWarning
+from lib389._constants import is_skipped_entry_warning
 from lib389.cli_base import CustomHelpFormatter
 from lib389.dseldif import DSEldif
 from pathlib import Path
@@ -87,7 +87,7 @@ def dbtasks_ldif2db(inst, log, args):
     if not ret:
         log.fatal("ldif2db failed")
         return False
-    elif ret == TaskWarning.WARN_SKIPPED_IMPORT_ENTRY:
+    elif is_skipped_entry_warning(ret):
         log.warn("ldif2db successful with skipped entries")
     else:
         log.info("ldif2db successful")
