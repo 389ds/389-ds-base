@@ -8,6 +8,7 @@
 #
 import pytest
 import os
+import re
 import ldap
 import time
 from lib389.config import Encryption
@@ -60,11 +61,17 @@ def test_long_cipher_list(topo):
 
     topo.standalone.enable_tls()
     enc = Encryption(topo.standalone)
-    enc.set('nsSSL3Ciphers', CIPHER_LIST)
-    topo.standalone.restart()
-    enabled_ciphers = enc.get_attr_vals_utf8('nssslenabledciphers')
-    assert ENABLED_CIPHER in enabled_ciphers
-    assert DISABLED_CIPHER not in enabled_ciphers
+    original_ciphers = enc.get_attr_vals_utf8('nsSSL3Ciphers')
+
+    try:
+        enc.set('nsSSL3Ciphers', CIPHER_LIST)
+        topo.standalone.restart()
+        enabled_ciphers = enc.get_attr_vals_utf8('nssslenabledciphers')
+        assert ENABLED_CIPHER in enabled_ciphers
+        assert DISABLED_CIPHER not in enabled_ciphers
+    finally:
+        enc.set('nsSSL3Ciphers', original_ciphers)
+
 
 
 def connectWithOpenssl(topology_st, expect=True):
@@ -115,6 +122,58 @@ def setup_cipher_test(request, topo):
             topo.standalone.use_ldap_uri()
             topo.standalone.start()
     request.addfinalizer(fin)
+
+
+def get_dh_param_size(inst):
+    """Return the size in bits of the DH parameters offered by the server."""
+    cmdline = ['/usr/bin/openssl', 's_client', '-connect', f'{inst.host}:{inst.sslport}',
+               '-tls1_2', '-cipher', 'DHE']
+
+    log.info(f"Running cmdline: {' '.join(cmdline)}")
+
+    output = subprocess.run(cmdline, input=b'', stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=5).stdout.decode()
+    match = re.search(r'(?:Server|Peer) Temp Key: DH, (\d+) bits', output)
+    assert match, f'Could not determine the DH parameter size from the handshake:\n{output}'
+    return int(match.group(1))
+
+
+def test_dh_param_size(topo):
+    """Verify the DH parameter size offered by the server and allowWeakDHParam behavior
+
+    :id: 9f024148-3348-4d05-8147-f6ac87dbe736
+    :setup: Standalone Instance
+    :steps:
+        1. Enable TLS and restart the server
+        2. Inspect the DH parameter size offered during a TLS handshake
+        3. Set allowWeakDHParam to on and restart the server
+        4. Inspect the DH parameter size offered during a TLS handshake
+    :expectedresults:
+        1. Success
+        2. The offered DH parameter size is at least 2048 bits
+        3. Success
+        4. The offered DH parameter size is still at least 2048 bits,
+           because NSS enforces a 2048-bit minimum for DH parameters
+    """
+    topo.standalone.enable_tls()
+    allow_weak_dh_param = topo.standalone.encryption.get_attr_val('allowWeakDHParam')
+
+    try:
+        log.info('Checking the default DH parameter size')
+        assert get_dh_param_size(topo.standalone) >= 2048
+
+        log.info('Enabling weak DH parameters and restarting the server')
+        topo.standalone.encryption.set('allowWeakDHParam', 'on')
+        topo.standalone.restart()
+
+        log.info('Checking that the weak DH parameter size is still not offered')
+        assert get_dh_param_size(topo.standalone) >= 2048
+    finally:
+        if allow_weak_dh_param is None:
+            topo.standalone.encryption.remove_all('allowWeakDHParam')
+        else:
+            topo.standalone.encryption.set('allowWeakDHParam', allow_weak_dh_param)
+        topo.standalone.restart()
 
 
 def test_cipher_policy_allowWeakCipher(topo, setup_cipher_test):
