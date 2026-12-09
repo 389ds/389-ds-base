@@ -13,12 +13,13 @@ import time
 import datetime
 from lib389.utils import get_default_db_lib
 from lib389.tasks import DBCompactTask
-from lib389.backend import DatabaseConfig
+from lib389.backend import Backend, DatabaseConfig
+from lib389.dseldif import DSEldif
 from lib389._mapped_object import DSLdapObject
 from test389.topologies import topology_m1 as topo
 from lib389.utils import ldap, ds_is_older
 from lib389.idm.user import UserAccounts
-from lib389._constants import DEFAULT_SUFFIX
+from lib389._constants import DEFAULT_BENAME, DEFAULT_SUFFIX
 
 
 pytestmark = pytest.mark.tier2
@@ -100,21 +101,28 @@ def test_compact_db_task(topo):
 
 
 @pytest.mark.skipif(get_default_db_lib() == "mdb", reason="Not supported over mdb")
-def test_compaction_interval_and_time(topo):
+def test_compaction_interval_and_time(topo, request):
     """Test dbcompact is successful when nsslapd-db-compactdb-interval and nsslapd-db-compactdb-time is set
 
     :id: f361bee9-d7e7-4569-9255-d7b60dd9d92e
     :customerscenario: True
     :setup: Supplier Instance
     :steps:
-        1. Configure compact interval and time
-        2. Check compaction occurs as expected
+        1. Back up the supplier, configure compaction, and restart it
+        2. Change the interval and time after compaction has been scheduled
+        3. Restore the backup online before the replacement time
+        4. Check that each backend is compacted once at the replacement time
     :expectedresults:
-        1. Success
-        2. Success
+        1. Compaction is scheduled at the configured time after restart
+        2. The replacement time is logged
+        3. Restore succeeds and the original time passes without a sweep
+        4. Both restored backends are compacted once
     """
 
     inst = topo.ms["supplier1"]
+
+    second = Backend(inst).create(properties={'cn': 'compactRoot', 'nsslapd-suffix': 'dc=compact'})
+    request.addfinalizer(second.delete)
 
     # Add and delete some entries so compaction has something to do
     log.info("Adding and deleting 100 users ...")
@@ -132,30 +140,15 @@ def test_compaction_interval_and_time(topo):
         })
         user.delete()
 
-    # Calculate the compaction time (1 minute from now)
+    archive = 'compact-schedule'
+    backup = inst.backup_online(archive)
+    backup.wait()
+    assert backup.get_exit_code() == 0
+    request.addfinalizer(lambda: inst.del_backup(archive))
+
     now = datetime.datetime.now()
-    current_hour = now.hour
-    current_minute = now.minute + 2
-
-    if current_minute >= 60:
-        # handle time wrapping/rollover
-        current_minute = current_minute - 60
-        # Bump to the next hour
-        current_hour += 1
-
-    if current_hour < 10:
-        hour = "0" + str(current_hour)
-    else:
-        hour = str(current_hour)
-    if current_minute < 10:
-        minute = "0" + str(current_minute)
-    else:
-        minute = str(current_minute)
-
-    compact_time = hour + ":" + minute
-
-    # Get number of seconds to wait before compaction should happen
-    wait_seconds = 120 - now.second
+    target = (now + datetime.timedelta(minutes=2)).replace(second=0, microsecond=0)
+    compact_time = target.strftime("%H:%M")
 
     # Set compaction TOD
     log.debug("compact time: %s", compact_time)
@@ -171,14 +164,25 @@ def test_compaction_interval_and_time(topo):
 
     # Make sure we can handle a restart correctly
     inst.stop()
-    log.debug("sleeping for: %d", wait_seconds - 45)
-    time.sleep(wait_seconds - 45)
+    inst.deleteErrorLogs(restart=False)
+    # Start with the 45-second interval already expired and the target still ahead.
+    DSEldif(inst).replace(BDB_CONFIG_DN, 'nsslapd-db-compactdb-starttime', str(int(time.time()) - 60))
     inst.start()
-    time.sleep(17)
+    assert _wait_for_log_line(inst, "database compaction scheduled for: " + target.strftime("%Y-%m-%d %H:%M"))
 
-    now = datetime.datetime.now()
-    log.debug("checking now: %s", str(now))
-    assert inst.searchErrorsLog("Compacting databases")
+    replacement = target + datetime.timedelta(minutes=1)
+    # The next interval must be longer than this test. Only the pending
+    # sweep can compact the restored backends at the replacement time.
+    config.set([('nsslapd-db-compactdb-time', replacement.strftime("%H:%M")),
+                ('nsslapd-db-compactdb-interval', '86400')])
+    assert _wait_for_log_line(inst, "database compaction scheduled for: " + replacement.strftime("%Y-%m-%d %H:%M"))
+    restore = inst.restore_online(archive)
+    restore.wait()
+    assert restore.get_exit_code() == 0
+    _assert_no_log_line_for(inst, ["Compacting databases"], (target - datetime.datetime.now()).total_seconds() + 5)
+    assert _wait_for_log_line(inst, "Compacting databases finished", timeout=75)
+    visits = inst.ds_error_log.match(".*Compacting DB: ", after_pattern=".*Restore finished")
+    assert sorted(line.split()[-1] for line in visits) == sorted([DEFAULT_BENAME, "compactRoot"])
     inst.deleteErrorLogs(restart=False)
 
 
@@ -261,8 +265,7 @@ def test_no_compaction_near_scheduled_time(topo):
 
 @pytest.mark.skipif(get_default_db_lib() == "mdb", reason="Not supported over mdb")
 def test_disable_compaction_after_already_scheduled(topo):
-    """Test that disabling compaction (interval=0) after a compaction event was
-    already queued prevents the queued event from actually running.
+    """Disabling compaction cancels a sweep that has already been scheduled.
 
     :id: bbddd990-5f15-44fa-af4a-de84f2ec53f4
     :customerscenario: True
@@ -282,13 +285,14 @@ def test_disable_compaction_after_already_scheduled(topo):
     inst = topo.ms["supplier1"]
     config = DatabaseConfig(inst)
 
-    target = datetime.datetime.now() + datetime.timedelta(seconds=15)
-    compact_time = target.strftime("%H:%M")
-
-    log.info("Setting compactdb-interval=30, compactdb-time=%s (~15s from now)", compact_time)
-    config.set([('nsslapd-db-compactdb-interval', '30'),
-                ('nsslapd-db-compactdb-time', compact_time)])
+    config.set([('nsslapd-db-compactdb-interval', '0')])
     inst.deleteErrorLogs(restart=True)
+
+    # The time of day accepts hours and minutes. Leave at least 15 seconds
+    # before the next target, including when this test starts late in a minute.
+    target = (datetime.datetime.now() + datetime.timedelta(seconds=75)).replace(second=0, microsecond=0)
+    config.set([('nsslapd-db-compactdb-time', target.strftime("%H:%M")),
+                ('nsslapd-db-compactdb-interval', '30')])
 
     assert _wait_for_log_line(inst, "database compaction scheduled for", timeout=10, poll_interval=1), \
         "Compaction was never scheduled"
@@ -296,7 +300,7 @@ def test_disable_compaction_after_already_scheduled(topo):
     log.info("Disabling compaction before the scheduled time arrives ...")
     config.set([('nsslapd-db-compactdb-interval', '0')])
 
-    _assert_no_log_line_for(inst, ["Compacting databases"], duration=25, poll_interval=2)
+    _assert_no_log_line_for(inst, ["Compacting databases"], (target - datetime.datetime.now()).total_seconds() + 5)
     inst.deleteErrorLogs(restart=False)
 
 

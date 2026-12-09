@@ -88,6 +88,11 @@ void test_hibp_concurrent_requests(void **state);
 
 void test_plugin_hello(void **state);
 
+#ifndef WITH_LIBBDB_RO
+void test_plugin_bdb_compact_retry(void **state);
+void test_plugin_bdb_busy_maintenance(void **state);
+#endif
+
 /* plugin-pwdstorage-pbkdf2 */
 
 int test_plugin_pwdstorage_nss_setup(void **state);

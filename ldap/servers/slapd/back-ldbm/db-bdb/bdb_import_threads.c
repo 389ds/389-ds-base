@@ -2977,17 +2977,13 @@ bdb_bulk_import_start(Slapi_PBlock *pb)
     job->inst = (ldbm_instance *)be->be_instance_info;
 
     /* check if an import/restore is already ongoing... */
-    PR_Lock(job->inst->inst_config_mutex);
-    if (job->inst->inst_flags & INST_FLAG_BUSY) {
-        PR_Unlock(job->inst->inst_config_mutex);
+    if (instance_set_busy(job->inst) != 0) {
         slapi_log_err(SLAPI_LOG_WARNING, "bdb_bulk_import_start",
                       "'%s' is already in the middle of another task and cannot be disturbed.\n",
                       job->inst->inst_name);
         FREE(job);
         return SLAPI_BI_ERR_BUSY;
     }
-    job->inst->inst_flags |= INST_FLAG_BUSY;
-    PR_Unlock(job->inst->inst_config_mutex);
 
     /* take backend offline */
     slapi_mtn_be_disable(be);
