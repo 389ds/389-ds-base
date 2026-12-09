@@ -131,6 +131,15 @@ pagedresults_parse_control_value(Slapi_PBlock *pb,
         ber_free(ber, 1);
         return LDAP_PROTOCOL_ERROR;
     }
+    if (*pagesize < 0) {
+        /* The control syntax limits the page size to INTEGER (0 .. maxInt);
+         * a negative size silently disables page truncation. */
+        slapi_log_err(SLAPI_LOG_ERR, "pagedresults_parse_control_value",
+                      "<= invalid page size %d\n", *pagesize);
+        ber_free(ber, 1);
+        slapi_ch_free_string(&cookie.bv_val);
+        return LDAP_PROTOCOL_ERROR;
+    }
     if (!maxreqs) {
         slapi_log_err(SLAPI_LOG_ERR, "pagedresults_parse_control_value",
                       "Simple paged results requests per conn exceeded the limit: %d\n",
