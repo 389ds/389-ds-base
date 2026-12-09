@@ -16,6 +16,20 @@
 
 #include "back-ldbm.h"
 
+/*
+ * Legacy INDEX_FN indexers reached through matchrule_values_to_keys_sv store
+ * backend-owned Slapi_Value** wrappers in SLAPI_PLUGIN_MR_KEYS; raw INDEX_FN
+ * paths (e.g. sort) leave plugin-owned struct berval ** there instead.
+ *
+ * Track wrapper ownership via SLAPI_PLUGIN_MR_FILTER_REUSABLE on the indexer
+ * pblock (unused for filtering here).  Do not use SLAPI_PLUGIN_MR_FLAGS: that
+ * slot writes the registered plugin's plg_mr_flags, not per-indexer state.
+ */
+#define MR_BACKEND_OWNS_SV_WRAPPER_KEYS 2
+
+static unsigned int mr_keys_owner_none;
+static unsigned int mr_keys_owner_backend_sv = MR_BACKEND_OWNS_SV_WRAPPER_KEYS;
+
 /* NPCTE fix for bug # 394184, SD, 20 Jul 00 */
 /* replace the hard coded return value by the appropriate LDAP error code */
 /*
@@ -79,24 +93,28 @@ int
 destroy_matchrule_indexer(Slapi_PBlock *pb)
 {
     Slapi_Value **keys = NULL;
+    unsigned int keys_owner = 0;
     int32_t (*mrDESTROY)(Slapi_PBlock *) = NULL;
-    if (!slapi_pblock_get(pb, SLAPI_PLUGIN_DESTROY_FN, &mrDESTROY)) {
-        if (mrDESTROY != NULL) {
-            mrDESTROY(pb);
-        }
-    }
-    /* matching rule indexers which handle Slapi_Value**
-       directly will own the keys, free them, and set
-       SLAPI_PLUGIN_MR_KEYS to NULL in the destroy
-       function - the old style matching rule indexers
-       which only deal with struct berval ** will not
-       free the Slapi_Value** wrappers so we have to free
-       them here */
+
     slapi_pblock_get(pb, SLAPI_PLUGIN_MR_KEYS, &keys);
-    if (keys) {
+    slapi_pblock_get(pb, SLAPI_PLUGIN_MR_FILTER_REUSABLE, &keys_owner);
+    if (keys != NULL && keys_owner == MR_BACKEND_OWNS_SV_WRAPPER_KEYS) {
+        /* matchrule_values_to_keys_sv built Slapi_Value** wrappers via
+         * valuearray_init_bervalarray; mrDESTROY clears SLAPI_PLUGIN_MR_KEYS
+         * without freeing those wrappers. */
         valuearray_free(&keys);
         slapi_pblock_set(pb, SLAPI_PLUGIN_MR_KEYS, NULL);
     }
+
+    if (!slapi_pblock_get(pb, SLAPI_PLUGIN_DESTROY_FN, &mrDESTROY)) {
+        if (mrDESTROY != NULL) {
+            /* Plugin destroy owns raw struct berval ** keys and INDEX_SV_FN
+             * Slapi_Value ** keys; only backend wrappers are pre-freed above. */
+            mrDESTROY(pb);
+        }
+    }
+
+    slapi_pblock_set(pb, SLAPI_PLUGIN_MR_FILTER_REUSABLE, &mr_keys_owner_none);
     return 0;
 }
 
@@ -132,6 +150,8 @@ matchrule_values_to_keys_sv(Slapi_PBlock *pb, Slapi_Value **input_values, Slapi_
 {
     int32_t (*mrINDEX)(Slapi_PBlock *) = NULL;
 
+    slapi_pblock_set(pb, SLAPI_PLUGIN_MR_FILTER_REUSABLE, &mr_keys_owner_none);
+
     slapi_pblock_get(pb, SLAPI_PLUGIN_MR_INDEX_SV_FN, &mrINDEX);
     if (NULL == mrINDEX) { /* old school - does not have SV function */
         int rc;
@@ -141,6 +161,9 @@ matchrule_values_to_keys_sv(Slapi_PBlock *pb, Slapi_Value **input_values, Slapi_
         valuearray_init_bervalarray(bvo, output_values);
         /* store output values in SV form - caller expects SLAPI_PLUGIN_MR_KEYS is Slapi_Value** */
         slapi_pblock_set(pb, SLAPI_PLUGIN_MR_KEYS, *output_values);
+        if (*output_values != NULL) {
+            slapi_pblock_set(pb, SLAPI_PLUGIN_MR_FILTER_REUSABLE, &mr_keys_owner_backend_sv);
+        }
         return rc;
     }
 
