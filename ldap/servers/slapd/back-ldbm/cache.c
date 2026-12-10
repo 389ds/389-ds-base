@@ -1467,7 +1467,7 @@ entrycache_replace(struct cache *cache, struct backentry *olde, struct backentry
     entry_size = cache_entry_size(newe);
 
     /* Might have added/removed a referral */
-    if (slapi_entry_attr_find(newe->ep_entry, "ref", &attr) && attr) {
+    if (slapi_entry_attr_find(newe->ep_entry, "ref", &attr) == 0 && attr) {
         slapi_entry_set_flag(newe->ep_entry, SLAPI_ENTRY_FLAG_REFERRAL);
     } else {
         slapi_entry_clear_flag(newe->ep_entry, SLAPI_ENTRY_FLAG_REFERRAL);
@@ -1814,7 +1814,7 @@ entrycache_add_int(struct cache *cache, struct backentry *e, int state, struct b
 
     /* Check for referrals now so we don't have to do it for every base
      * search in the future */
-    if (slapi_entry_attr_find(e->ep_entry, "ref", &attr) && attr) {
+    if (slapi_entry_attr_find(e->ep_entry, "ref", &attr) == 0 && attr) {
         slapi_entry_set_flag(e->ep_entry, SLAPI_ENTRY_FLAG_REFERRAL);
     } else {
         slapi_entry_clear_flag(e->ep_entry, SLAPI_ENTRY_FLAG_REFERRAL);
