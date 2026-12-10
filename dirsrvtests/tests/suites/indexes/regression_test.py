@@ -222,7 +222,7 @@ def check_dbi(dbsh, attr_name, expected = True, lowercase=False):
 
 
 class PersonPosix(DSLdapObject):
-    def __init__(self, instance, dn=None): 
+    def __init__(self, instance, dn=None):
         super(PersonPosix, self).__init__(instance, dn)
         self._rdn_attribute = 'cn'
         self._must_attributes = [ 'uid', 'cn', 'sn', 'uidNumber', 'gidNumber', 'homeDirectory' ]
@@ -245,7 +245,7 @@ class PersonPosixs(DSLdapObjects):
 
 
 class PersonOrg(DSLdapObject):
-    def __init__(self, instance, dn=None): 
+    def __init__(self, instance, dn=None):
         super(PersonOrg, self).__init__(instance, dn)
         self._rdn_attribute = 'cn'
         self._must_attributes = [ 'cn', 'sn' ]
@@ -642,10 +642,11 @@ def test_reindex_task_with_type(topo, set_description_index):
         4. Success
         5. Should have: more equality keys than in step 2
                         one presence key
-                        some substrings keys
+                        no substring keys (partial reindex omits sub)
         6. Success
         7. Success
-        8. Should have same counts than in step 5
+        8. Should have same counts than in step 5 except substring should now
+           have keys
     """
     (indexes, attr) = set_description_index
     inst = topo.standalone
@@ -676,7 +677,7 @@ def test_reindex_task_with_type(topo, set_description_index):
     keys2s = count_keys(inst, DEFAULT_BENAME, attr, prefix='*')
     assert keys2e > keys1
     assert keys2p > 0
-    assert keys2s > 0
+    assert keys2s == 0
 
     # Reindex attr without types
     log.info(f'Reindex {attr} without types')
@@ -694,7 +695,7 @@ def test_reindex_task_with_type(topo, set_description_index):
     keys3s = count_keys(inst, DEFAULT_BENAME, attr, prefix='*')
     assert keys3e == keys2e
     assert keys3p == keys2p
-    assert keys3s == keys2s
+    assert keys3s > 0
 
 
 def test_task_and_be(topo, add_backend_and_ldif_50K_users):

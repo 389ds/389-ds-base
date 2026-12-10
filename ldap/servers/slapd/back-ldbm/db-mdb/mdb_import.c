@@ -1293,12 +1293,35 @@ process_db2index_attrs(Slapi_PBlock *pb, ImportCtx_t *ctx)
     char *attrname = NULL;
     char *pt = NULL;
     int i;
+    backend *be = NULL;
+
+    if (ctx && ctx->job && ctx->job->inst) {
+        be = ctx->job->inst->inst_be;
+    }
 
     slapi_pblock_get(pb, SLAPI_DB2INDEX_ATTRS, &attrs);
     /* Should perhaps add some tests to check that indexes are valid */
     for (i = 0; attrs && attrs[i]; i++) {
         switch (attrs[i][0]) {
         case 't': /* attribute type to index */
+            /* Partial reindex (attr:type,...) must narrow the in-memory
+             * index mask, same as bdb_db2index (db2index_add_indexed_attr). */
+            if (be && strchr(attrs[i] + 1, ':') != NULL) {
+                struct attrinfo *ai = NULL;
+
+                db2index_add_indexed_attr(be, attrs[i]);
+                attrname = slapi_ch_strdup(attrs[i] + 1);
+                pt = strchr(attrname, ':');
+                if (pt != NULL) {
+                    *pt = '\0';
+                }
+                ainfo_get(be, attrname, &ai);
+                if (ai != NULL) {
+                    ai->ai_indexmask |= INDEX_OFFLINE;
+                }
+                slapi_ch_array_add(&ctx->indexAttrs, attrname);
+                break;
+            }
             attrname = slapi_ch_strdup(attrs[i] + 1);
             /* Strip index type */
             pt = strchr(attrname, ':');
