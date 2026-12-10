@@ -177,6 +177,7 @@ typedef struct dbmdb_ctx_t
     MDB_dbi dbinames_dbi;          /* __DBNAMES database handler */
     MDB_env *env;
     int readonly;                  /* Tells that env is open in readonly mode */
+    bool clear_disorderly_marker;  /* Remove the disorderly shutdown marker even if a disorderly shutdown was detected */
     pthread_rwlock_t dbmdb_env_lock; /* txn global lock */
     perfctrs_private *perf_private;  /* Performance counter data (shared memory) */
     dbmdb_perfctrs_txn_t perf_rotxn; /* Read Only Txn Performance counter */

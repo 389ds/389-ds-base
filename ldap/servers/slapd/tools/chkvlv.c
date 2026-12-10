@@ -166,10 +166,22 @@ free_recno_elmt(recno_elmt_t *elmt)
     }
 }
 
+/*
+ * Database names are NUL terminated in __DBNAMES. Other records
+ * (like the disorderly shutdown marker) are not database names.
+ */
+int
+is_dbname(const MDB_val *key)
+{
+    return key->mv_size > 0 && ((char*)(key->mv_data))[key->mv_size-1] == '\0';
+}
+
 int
 count_cb(iterator_t *it, void *ctx)
 {
-    *(int*)ctx = it->count;
+    if (is_dbname(&it->key)) {
+        (*(int*)ctx)++;
+    }
     return 0;
 }
 
@@ -177,13 +189,18 @@ int
 store_dbi(iterator_t *it, void *ctx)
 {
     int rc = 0;
-    if (it->count > nbdbis) {
+    int *idx = ctx;
+    if (!is_dbname(&it->key)) {
+        return 0;
+    }
+    if (*idx >= nbdbis) {
         return MDB_NOTFOUND;
     }
     char *name = dup_val(&it->key);
-    T(mdb_dbi_open(it->txn, name , 0, &dbis[it->count].dbi));
-    dbis[it->count].name = name;
-    dbis[it->count].is_vlv = strstr(name, VLV_PREFIX) && !strstr(name, RECNO_CACHE_PREFIX);
+    T(mdb_dbi_open(it->txn, name , 0, &dbis[*idx].dbi));
+    dbis[*idx].name = name;
+    dbis[*idx].is_vlv = strstr(name, VLV_PREFIX) && !strstr(name, RECNO_CACHE_PREFIX);
+    (*idx)++;
     return 0;
 }
 
@@ -192,18 +209,20 @@ void open_dbis()
     int rc = 0;
     MDB_dbi dbi = 0;
 	MDB_txn *txn = 0;
+    int idx = 0;
 
     T(mdb_txn_begin(env, NULL, MDB_RDONLY, &txn));
     T(mdb_dbi_open(txn, "__DBNAMES", 0, &dbi));
     T(mdb_txn_commit(txn));
     T(mdb_txn_begin(env, NULL, MDB_RDONLY, &txn));
+    nbdbis = 0;
     T(iterate(txn, dbi, count_cb, &nbdbis));
     dbis = calloc(nbdbis, sizeof (dbi_t));
     if (!dbis) {
         fprintf(stderr, "Cannot alloc %ld bytes.\n", nbdbis*sizeof (dbi_t));
         exit(1);
     }
-    T(iterate(txn, dbi, store_dbi, NULL));
+    T(iterate(txn, dbi, store_dbi, &idx));
     T(mdb_txn_commit(txn));
 
     for (size_t count = 0; count < nbdbis; count++) {
@@ -347,7 +366,7 @@ int main(int argc, char **argv)
     int rc = 0;
     if (argc != 2) {
         printf("Usage: %s <dbdir>\n", argv[1]);
-        printf("\tThis tools check the lmdb vlv caches consistency\n")
+        printf("\tThis tools check the lmdb vlv caches consistency\n");
         exit(1);
     }
     char *dbdir = argv[1];

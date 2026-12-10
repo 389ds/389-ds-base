@@ -262,6 +262,10 @@ dbmdb_ldif2db(Slapi_PBlock *pb)
     slapi_pblock_set(pb, SLAPI_BACKEND, inst->inst_be);
     ret = dbmdb_run_ldif2db(pb);
     if (task_flags & SLAPI_TASK_RUNNING_FROM_COMMANDLINE) {
+        if (ret == 0) {
+            /* Data have been replaced: forget about any previous disorderly shutdown */
+            MDB_CONFIG(li)->clear_disorderly_marker = true;
+        }
         dblayer_close(li, DBLAYER_IMPORT_MODE);
     }
     if (ret == 0) {
