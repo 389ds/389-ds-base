@@ -122,6 +122,7 @@ windows_tot_run(Private_Repl_Protocol *prp)
     RUV *starting_ruv = NULL;
     Object *local_ruv_obj = NULL;
     int one_way;
+    bool sync_from_ad;
 
     slapi_log_err(SLAPI_LOG_TRACE, windows_repl_plugin_name, "=> windows_tot_run\n");
 
@@ -129,16 +130,23 @@ windows_tot_run(Private_Repl_Protocol *prp)
 
     prp->stopped = 0;
     if (prp->terminate) {
-        prp->stopped = 1;
-        goto done;
+        goto stopped;
     }
 
     one_way = windows_private_get_one_way(prp->agmt);
+    sync_from_ad = one_way == ONE_WAY_SYNC_DISABLED || one_way == ONE_WAY_SYNC_FROM_AD;
 
     windows_conn_set_timeout(prp->conn, agmt_get_timeout(prp->agmt));
 
     /* acquire remote replica */
     agmt_set_last_init_start(prp->agmt, slapi_current_utc_time());
+    /* A total refresh resets the cookie and saves it after each of two
+     * DirSync passes. Reserve the database before starting either pass. */
+    if (sync_from_ad && slapi_begin_backend_maintenance(PR_FALSE)) {
+        agmt_set_last_init_status(prp->agmt, LDAP_BUSY, 0, 0, NULL);
+        agmt_set_last_init_end(prp->agmt, slapi_current_utc_time());
+        goto stopped;
+    }
 
     rc = windows_acquire_replica(prp, &ruv, 0 /* don't check RUV for total protocol */);
     /* We never retry total protocol, even in case a transient error.
@@ -152,7 +160,6 @@ windows_tot_run(Private_Repl_Protocol *prp)
         goto done;
     } else if (prp->terminate) {
         windows_conn_disconnect(prp->conn);
-        prp->stopped = 1;
         goto done;
     }
 
@@ -174,7 +181,7 @@ windows_tot_run(Private_Repl_Protocol *prp)
                                         windows_private_get_windows_treetop(prp->agmt),
                                         1 /* is_total == TRUE */);
 
-    if ((one_way == ONE_WAY_SYNC_DISABLED) || (one_way == ONE_WAY_SYNC_FROM_AD)) {
+    if (sync_from_ad) {
         /* get everything */
         windows_dirsync_inc_run(prp);
     }
@@ -239,7 +246,7 @@ windows_tot_run(Private_Repl_Protocol *prp)
     }
 
     /* Do another dirsync to ensure we get GUIDs for newly added entries. */
-    if ((one_way == ONE_WAY_SYNC_DISABLED) || (one_way == ONE_WAY_SYNC_FROM_AD)) {
+    if (sync_from_ad) {
         windows_dirsync_inc_run(prp);
     }
 
@@ -261,8 +268,12 @@ done:
         ruv_destroy(&starting_ruv);
     }
 
-    prp->stopped = 1;
     ruv_destroy(&ruv);
+    if (sync_from_ad) {
+        slapi_end_backend_maintenance();
+    }
+stopped:
+    prp->stopped = 1;
     slapi_log_err(SLAPI_LOG_TRACE, windows_repl_plugin_name, "<= windows_tot_run\n");
 }
 

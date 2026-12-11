@@ -20,6 +20,7 @@ run_plugin_tests(void)
 {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_plugin_hello),
+        cmocka_unit_test(test_ldbm_restore_rollback_readonly),
         cmocka_unit_test_setup_teardown(test_plugin_pwdstorage_pbkdf2_auth,
                                         test_plugin_pwdstorage_nss_setup,
                                         test_plugin_pwdstorage_nss_stop),

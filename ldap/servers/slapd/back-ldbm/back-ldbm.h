@@ -783,6 +783,8 @@ typedef struct _attrcrypt_state_private attrcrypt_state_private;
 /* please lock inst_config_mutex before changing inst_flags */
 #define INST_FLAG_BUSY     0x0001 /* instance is doing an import or restore. */
 #define INST_FLAG_READONLY 0x0002 /* instance is truly readonly */
+#define INST_FLAG_READONLY_PENDING 0x0004 /* nsslapd-readonly changed while busy */
+#define INST_FLAG_APPLYING_READONLY 0x0008 /* plain reservation owns BUSY until it applies the last change */
 
 /* Structure used to hold instance specific information. */
 typedef struct ldbm_instance

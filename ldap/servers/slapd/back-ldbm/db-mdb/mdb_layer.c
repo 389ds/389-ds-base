@@ -190,6 +190,9 @@ dbmdb_start(struct ldbminfo *li, int dbmode)
          * So we determine here the max key lenght
          */
         li->li_max_key_len = mdb_env_get_maxkeysize(MDB_CONFIG(li)->env) - sizeof (ID);
+        if (dbmode == DBLAYER_NORMAL_MODE) {
+            slapi_task_enable_mdb_compaction();
+        }
     }
     return rc;
 }
@@ -2893,89 +2896,6 @@ const char *
 dbmdb_public_get_db_suffix(void)
 {
     return LDBM_FILENAME_SUFFIX;
-}
-
-int
-dbmdb_public_dblayer_compact(Slapi_Backend *be, PRBool just_changelog)
-{
-    struct ldbminfo *li = NULL;
-    Slapi_Backend *be1 = NULL;
-    dbmdb_ctx_t *ctx = NULL;
-    char *newdb_name = NULL;
-    char *db_name = NULL;
-    char *cookie = NULL;
-    int newdb_fd = -1;
-    Slapi_PBlock *pb;
-    int32_t rc = -1;
-
-    /* dbmdb_public_dblayer_compact is called in loop (walking all non private backends)
-     *  but as mdb database is common for all backends we should only compact once
-     *  so let's do it only for first backend.
-     */
-    be1 = slapi_get_first_backend(&cookie);
-    while (be1 && be1->be_private) {
-        be1 = (backend *)slapi_get_next_backend(cookie);
-    }
-    slapi_ch_free_string(&cookie);
-    if (be != be1) {
-        return 0;
-    }
-    assert(be);
-    slapi_log_err(SLAPI_LOG_NOTICE, "dbmdb_public_dblayer_compact",
-                  "Compacting databases ...\n");
-
-    pb = slapi_pblock_new();
-    slapi_pblock_set(pb, SLAPI_PLUGIN, (be->be_database));
-    slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &li);
-    ctx = MDB_CONFIG(li);
-    db_name = slapi_ch_smprintf("%s/%s", ctx->home, DBMAPFILE);
-    newdb_name = slapi_ch_smprintf("%s/%s.bak", ctx->home, DBMAPFILE);
-    newdb_fd = open(newdb_name, O_CREAT|O_WRONLY|O_TRUNC, li->li_mode | 0600);
-    if (newdb_fd < 0) {
-        slapi_log_err(SLAPI_LOG_ERR, "dbmdb_public_dblayer_compact",
-                      "Failed to create database copy. Error is %d, File is %s\n",
-                      errno, newdb_name);
-        slapi_ch_free_string(&newdb_name);
-        slapi_pblock_destroy(pb);
-        return -1;
-    }
-
-    rc = ldbm_temporary_close_all_instances(pb);
-    if (!rc) {
-        goto out;
-    }
-    rc = mdb_env_copyfd2(ctx->env, newdb_fd, MDB_CP_COMPACT);
-    if (!rc) {
-        slapi_log_err(SLAPI_LOG_ERR, "dbmdb_public_dblayer_compact",
-                      "Failed to compact the database. Error is %d (%s), File is %s\n",
-                      rc, mdb_strerror(rc), newdb_name);
-        goto out;
-    }
-    /* Close the mdb env and release the plugin resources */
-    dbmdb_ctx_close(ctx);
-    rc = rename (newdb_name, db_name);
-    if (!rc) {
-        slapi_log_err(SLAPI_LOG_ERR, "dbmdb_public_dblayer_compact",
-                      "Failed to rename the database copy from %s to %s. Error is %d\n",
-                      newdb_name, db_name, errno);
-    }
-    /* reopen the mdb env and initialize the plugin resources */
-    mdb_init(li, NULL);
-
-out:
-    rc = ldbm_restart_temporary_closed_instances(pb);
-    slapi_pblock_destroy(pb);
-    if (newdb_fd>=0 && close(newdb_fd)) {
-        slapi_log_err(SLAPI_LOG_ERR, "dbmdb_public_dblayer_compact",
-                      "Failed to close the database copy. Error is %d, File is %s\n",
-                      errno, newdb_name);
-    }
-    unlink(newdb_name);
-    slapi_ch_free_string(&newdb_name);
-    slapi_ch_free_string(&db_name);
-    slapi_log_err(SLAPI_LOG_NOTICE, "dbmdb_public_dblayer_compact",
-                  "Compacting databases finished.\n");
-    return rc;
 }
 
 int

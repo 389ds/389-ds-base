@@ -447,6 +447,7 @@ void slapi_filter_optimise(Slapi_Filter *f);
                                                   * bind rather than a normal password change */
 #define OP_FLAG_SUBENTRIES_FALSE 0x04000000      /* Normal entries are visible and subentries are not */
 #define OP_FLAG_SUBENTRIES_TRUE 0x08000000       /* Subentries are visible and normal entries are not */
+#define OP_FLAG_REPL_REFRESH_DONE 0x10000000     /* Agreement refresh marker deletion by replication */
 
 /* reverse search states */
 #define REV_STARTED 1
@@ -1178,6 +1179,20 @@ int slapi_uniqueIDGenerateFromNameString(char **uId,
 /*****************************************************************************
  * JCMREPL - Added for the replication plugin.
  */
+
+/* Freeze DSE writes affecting backends and local replication maintenance.
+ * Operations holding server locks must use nonblocking admission. */
+void slapi_task_enable_mdb_compaction(void);
+int slapi_mdb_compaction_begin(Slapi_Backend *config_be);
+void slapi_mdb_compaction_end(void);
+PRThread *slapi_mdb_compaction_owner(void);
+#define slapi_mdb_compaction_busy() (slapi_mdb_compaction_owner() != NULL)
+int slapi_begin_backend_maintenance(PRBool wait);
+void slapi_end_backend_maintenance(void);
+
+/* Slot 1 saves a configured replica root after the MDB task drains writes. */
+#define MDB_COMPACT_REPL_API_GUID "27ba754b-a044-48a6-9998-e93590a02d1d"
+typedef int (*mdb_compact_repl_checkpoint_fn)(const char *root);
 
 void schema_expand_objectclasses_nolock(Slapi_Entry *e);
 
