@@ -1140,7 +1140,7 @@ export class LocalPwPolicy extends React.Component {
                 passwordmaxsequence: "--pwdmaxseq",
                 passwordmaxseqsets: "--pwdmaxseqsets",
                 passwordmaxclasschars: "--pwdmaxclasschars",
-                passwordmincategories: "--pwdmincatagories",
+                passwordmincategories: "--pwdmincategories",
                 passwordmintokenlength: "--pwdmintokenlen",
                 passwordbadwords: "--pwdbadwords",
                 passworduserattributes: "--pwduserattrs",
