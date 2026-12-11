@@ -159,7 +159,10 @@ ldbm_back_archive2ldbm(Slapi_PBlock *pb)
     slapi_pblock_get(pb, SLAPI_SEQ_VAL, &rawdirectory);
     slapi_pblock_get(pb, SLAPI_BACKEND_TASK, &task);
     slapi_pblock_get(pb, SLAPI_TASK_FLAGS, &task_flags);
-    li->li_flags = run_from_cmdline = (task_flags & SLAPI_TASK_RUNNING_FROM_COMMANDLINE);
+    /* Keep the implementation bits (LI_LMDB_IMPL drives the lock order, see
+     * dblayer_lock_inside_txn): only the task flag may be replaced here. */
+    run_from_cmdline = (task_flags & SLAPI_TASK_RUNNING_FROM_COMMANDLINE);
+    li->li_flags = (li->li_flags & ~SLAPI_TASK_RUNNING_FROM_COMMANDLINE) | run_from_cmdline;
 
     if (!rawdirectory || !*rawdirectory) {
         slapi_log_err(SLAPI_LOG_ERR, "ldbm_back_archive2ldbm", "No archive name\n");
@@ -281,7 +284,10 @@ ldbm_back_ldbm2archive(Slapi_PBlock *pb)
     slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &li);
     slapi_pblock_get(pb, SLAPI_SEQ_VAL, &rawdirectory);
     slapi_pblock_get(pb, SLAPI_TASK_FLAGS, &task_flags);
-    li->li_flags = run_from_cmdline = (task_flags & SLAPI_TASK_RUNNING_FROM_COMMANDLINE);
+    /* Keep the implementation bits (LI_LMDB_IMPL drives the lock order, see
+     * dblayer_lock_inside_txn): only the task flag may be replaced here. */
+    run_from_cmdline = (task_flags & SLAPI_TASK_RUNNING_FROM_COMMANDLINE);
+    li->li_flags = (li->li_flags & ~SLAPI_TASK_RUNNING_FROM_COMMANDLINE) | run_from_cmdline;
 
     slapi_pblock_get(pb, SLAPI_BACKEND_TASK, &task);
 
