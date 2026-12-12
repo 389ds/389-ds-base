@@ -336,7 +336,7 @@ def create_parser(subparsers):
     set_parser.add_argument('--pwdmaxseq', help="The maximum number of allowed monotonic character sequences in a password")
     set_parser.add_argument('--pwdmaxseqsets', help="The maximum number of allowed monotonic character sequences that can be duplicated in a password")
     set_parser.add_argument('--pwdmaxclasschars', help="The maximum number of sequential characters from the same character class that is allowed in a password")
-    set_parser.add_argument('--pwdmincategories', '--pwdmincatagories', help="The minimum number of syntax category checks")
+    set_parser.add_argument('--pwdmincategories', '--pwdmincatagories', '--pwdminc', '--pwdminca', '--pwdmincat', help="The minimum number of syntax category checks")
     set_parser.add_argument('--pwdmintokenlen', help="Sets the smallest attribute value length that is used for trivial/user words checking.  This also impacts \"--pwduserattrs\"")
     set_parser.add_argument('--pwdbadwords', help="A space-separated list of words that can not be in a password")
     set_parser.add_argument('--pwduserattrs', help="A space-separated list of attributes whose values can not appear in the password (See \"--pwdmintokenlen\")")
