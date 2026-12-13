@@ -241,7 +241,7 @@ class PwPolicyManager(object):
             'pwdmaxseq': 'passwordmaxsequence',
             'pwdmaxseqsets': 'passwordmaxseqsets',
             'pwdmaxclasschars': 'passwordmaxclasschars',
-            'pwdmincatagories': 'passwordmincategories',
+            'pwdmincategories': 'passwordmincategories',
             'pwdmintokenlen': 'passwordmintokenlength',
             'pwdbadwords': 'passwordbadwords',
             'pwduserattrs': 'passworduserattributes',
