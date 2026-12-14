@@ -17,6 +17,7 @@ import signal
 import json
 from lib389._constants import DSRC_HOME
 from lib389.cli_conf import config as cli_config
+from lib389.cli_conf import dse as cli_dse
 from lib389.cli_conf import backend as cli_backend
 from lib389.cli_conf import directory_manager as cli_directory_manager
 from lib389.cli_conf import logging as cli_logs
@@ -73,6 +74,7 @@ cli_backend.create_parser(subparsers)
 cli_backup.create_parser(subparsers)
 cli_chaining.create_parser(subparsers)
 cli_config.create_parser(subparsers)
+cli_dse.create_parser(subparsers)
 cli_directory_manager.create_parsers(subparsers)
 cli_logs.create_parser(subparsers)
 cli_monitor.create_parser(subparsers)
