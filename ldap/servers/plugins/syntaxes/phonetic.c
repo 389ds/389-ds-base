@@ -106,8 +106,6 @@ word_dup(char *w)
 #define MAXPHONEMELEN 6
 #endif
 
-#define LDAP_UTF8COPY_MAX_STEP 6
-
 #if defined(SOUNDEX)
 
 /* lifted from isode-8.0 */
@@ -228,7 +226,7 @@ phonetic(char *Word)
 {
     unsigned char *n_start, *n, *n_end; /* pointers to string */
     char *metaph_end;                   /* pointers to metaph */
-    unsigned char ntrans[42];           /* word with uppercase letters */
+    unsigned char ntrans[44];           /* word with uppercase letters */
     int KSflag;                         /* state flag for X -> KS */
     char buf[MAXPHONEMELEN + 2];
     char *Metaph;
@@ -246,9 +244,6 @@ phonetic(char *Word)
             }
             ++Word;
         } else {
-            if ((size_t)(ntrans + sizeof(ntrans) - 4) - (size_t)n < LDAP_UTF8COPY_MAX_STEP) {
-                break;
-            }
             auto const size_t len = LDAP_UTF8COPY((char *)n, Word);
             n += len;
             Word += len;
