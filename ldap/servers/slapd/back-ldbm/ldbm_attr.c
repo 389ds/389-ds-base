@@ -58,6 +58,7 @@ attrinfo_delete(struct attrinfo **pp)
         slapi_ch_free((void **)&((*pp)->ai_attrcrypt));
         attr_done(&((*pp)->ai_sattr));
         attrinfo_delete_idlistinfo(&(*pp)->ai_idlistinfo);
+        slapi_ch_free((void **)&((*pp)->ai_substr_lens));
         if ((*pp)->ai_dblayer) {
             /* attriinfo is deleted.  Cleaning up the backpointer at the same time. */
             ((dblayer_handle *)((*pp)->ai_dblayer))->dblayer_handle_ai_backpointer = NULL;
@@ -112,12 +113,9 @@ attrinfo_delete_from_tree(backend *be, struct attrinfo *ai)
  * Called when a duplicate "index" line is encountered.
  *
  * returns 1 => original from init code, indexmask updated
- *       2 => original not from init code, warn the user
  *
  * Hard coded to return a 1 always...
- *
  */
-
 static int
 ainfo_dup(
     caddr_t val1,
@@ -132,7 +130,7 @@ ainfo_dup(
         charray_free(a->ai_index_rules);
         a->ai_index_rules = NULL;
     }
-    a->ai_indexmask |= b->ai_indexmask;
+    a->ai_indexmask = (a->ai_indexmask & ~INDEX_ANY) | b->ai_indexmask;
     if (b->ai_indexmask & INDEX_RULES) {
         charray_merge(&a->ai_index_rules, b->ai_index_rules, 1);
     }
