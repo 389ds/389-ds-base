@@ -243,7 +243,10 @@ dbimpl_setup(struct ldbminfo *li, const char *plgname)
     ldbm_config_setup_default(li);
 
     if (!plgname) {
-        ldbm_config_load_dse_info_phase0(li);
+        if (ldbm_config_load_dse_info_phase0(li)) {
+            slapi_log_err(SLAPI_LOG_CRIT, "dblayer_setup", "Failed to load the ldbm config\n");
+            return -1;
+        }
         plgname = li->li_backend_implement;
     }
     libpath = backend_implement_get_libpath(li, plgname);

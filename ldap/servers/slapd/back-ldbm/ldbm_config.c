@@ -278,18 +278,23 @@ ldbm_config_backend_implement_get(void *arg)
 }
 
 static int
-ldbm_config_backend_implement_set(void *arg, void *value, char *errorbuf __attribute__((unused)), int phase __attribute__((unused)), int apply)
+ldbm_config_backend_implement_set(void *arg, void *value, char *errorbuf, int phase __attribute__((unused)), int apply)
 {
     struct ldbminfo *li = (struct ldbminfo *)arg;
     int retval = LDAP_SUCCESS;
 
 #ifdef ENABLE_BDB
     if (strcasecmp(value, BDB_IMPL) && strcasecmp(value, LMDB_IMPL)) {
-        slapi_log_err(SLAPI_LOG_ERR, "ldbm_config_backend_implement_set", "Invalid db implementation value. It should be %s or %s.\n", BDB_IMPL, LMDB_IMPL);
+        slapi_create_errormsg(errorbuf, SLAPI_DSE_RETURNTEXT_SIZE,
+                              "Invalid db implementation value. It should be %s or %s.",
+                              BDB_IMPL, LMDB_IMPL);
 #else
     if (strcasecmp(value, LMDB_IMPL)) {
-        slapi_log_err(SLAPI_LOG_ERR, "ldbm_config_backend_implement_set", "Invalid db implementation value. It should be %s.\n", LMDB_IMPL);
+        slapi_create_errormsg(errorbuf, SLAPI_DSE_RETURNTEXT_SIZE,
+                              "Invalid db implementation value. It should be %s.",
+                              LMDB_IMPL);
 #endif
+        slapi_log_err(SLAPI_LOG_ERR, "ldbm_config_backend_implement_set", "%s\n", errorbuf);
         return LDAP_UNWILLING_TO_PERFORM;
     }
 
