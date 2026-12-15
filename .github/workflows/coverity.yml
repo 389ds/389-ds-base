@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Checkout and configure
-        run: autoreconf -fvi && ./configure
+        run: autoreconf -fvi && ./configure --enable-bdb
 
       - uses: vapier/coverity-scan-action@8fe7b0af23cbbd4eced5f63dcd2384640eaa5d49 # v1
         with:

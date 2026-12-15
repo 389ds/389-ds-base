@@ -10,7 +10,12 @@ ExcludeArch: i686
 %global __provides_exclude ^libjemalloc\\.so.*$
 %endif
 
+%bcond bdb 0
+%if %{with bdb}
 %bcond bundle_libdb %{defined rhel}
+%else
+%bcond bundle_libdb 0
+%endif
 %if %{with bundle_libdb}
 %global libdb_version 5.3
 %global libdb_base_version db-%{libdb_version}.28
@@ -29,10 +34,14 @@ ExcludeArch: i686
 %bcond repl_reports 1
 %endif
 
+%if %{without bdb}
+%bcond libbdb_ro 0
+%else
 %if 0%{?fedora} >= 43
 %bcond libbdb_ro 1
 %else
 %bcond libbdb_ro 0
+%endif
 %endif
 
 # This is used in certain builds to help us know if it has extra features.
@@ -136,7 +145,7 @@ BuildRequires:    libtsan
 BuildRequires:    libubsan
 %endif
 %endif
-%if %{without libbdb_ro}
+%if %{with bdb} && %{without libbdb_ro}
 %if %{without bundle_libdb}
 BuildRequires:    libdb-devel
 %endif
@@ -214,11 +223,13 @@ Requires:         cyrus-sasl-gssapi
 Requires:         cyrus-sasl-md5
 Requires:         cyrus-sasl-plain
 # For back-ldbm
-%if %{with libbdb_ro}
+%if %{with bdb} && %{with libbdb_ro}
 Requires:         %{name}-robdb-libs = %{version}-%{release}
 %else
+%if %{with bdb}
 %if %{without bundle_libdb}
 Requires:         libdb
+%endif
 %endif
 %endif
 Requires:         lmdb-libs
@@ -330,7 +341,7 @@ SNMP Agent for the 389 Directory Server base package.
 %package          logconv-perl
 Summary:          Legacy Perl log analyzer for 389 Directory Server
 Requires:         %{name} = %{version}-%{release}
-%if %{without libbdb_ro}
+%if %{with bdb} && %{without libbdb_ro}
 %if %{without bundle_libdb}
 Requires:         perl-DB_File
 %endif
@@ -512,6 +523,8 @@ popd
 autoreconf -fiv
 
 %configure \
+%if %{with bdb}
+          --enable-bdb \
 %if %{with libbdb_ro}
           --with-libbdb-ro \
 %else
@@ -519,6 +532,7 @@ autoreconf -fiv
 %endif
 %if %{with bundle_libdb}
            --with-bundle-libdb=%{_builddir}/%{libdb_base_version}/BUILD/%{libdb_base_dir}/dist/dist-tls \
+%endif
 %endif
            --with-selinux \
            --with-systemd \

@@ -592,13 +592,21 @@ else
   with_pythonexec=/usr/bin/python3
 fi
 
+AC_ARG_ENABLE([bdb],
+    AS_HELP_STRING([--enable-bdb], [Build with the Berkeley DB backend (default: disabled)]),
+    [], [enable_bdb=no])
+AM_CONDITIONAL([WITH_BDB], [test "$enable_bdb" = yes])
+
 dblib=".libs/libdb-5.3-389ds.so"
 AC_MSG_CHECKING(for --with-bundle-libdb)
 AC_ARG_WITH([bundle-libdb],
    AS_HELP_STRING([--with-bundle-libdb=PATH],
                   [Directory containing $dblib and db.h (if not using system libdb package)])
 )
-if test -n "$with_bundle_libdb"; then
+if test "$enable_bdb" != yes; then
+  with_bundle_libdb=no
+  AC_MSG_RESULT([no, BDB backend disabled])
+elif test -n "$with_bundle_libdb"; then
   if test  "$with_bundle_libdb" = no ; then
     with_bundle_libdb=no
   elif ! test -f "$with_bundle_libdb/db.h" ; then
@@ -612,6 +620,17 @@ else
   with_bundle_libdb=no
 fi
 AM_CONDITIONAL([BUNDLE_LIBDB],[test "$with_bundle_libdb" != no])
+if test "$enable_bdb" = yes; then
+    AC_DEFINE([ENABLE_BDB], [1], [Build with the Berkeley DB backend])
+else
+    with_libbdb_ro=no
+    db_lib=
+    db_inc=
+    db_incdir=
+    db_libver=
+    db_bdb_srcdir=
+    AM_CONDITIONAL([WITH_LIBBDB_RO],[false])
+fi
 
 
 AC_SUBST(prefixdir)
@@ -904,7 +923,9 @@ fi
 AM_CONDITIONAL([ENABLE_HIBP], [test "x$enable_hibp" = "xyes"])
 
 m4_include(m4/openldap.m4)
-if test $with_bundle_libdb = no; then
+if test "$enable_bdb" != yes; then
+    :
+elif test $with_bundle_libdb = no; then
     m4_include(m4/db.m4)
 else
     m4_include(m4/bundle_libdb.m4)
