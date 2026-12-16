@@ -1,5 +1,6 @@
 {
+  "$schema": "https://raw.githubusercontent.com/IBM/audit-ci/main/docs/schema.json",
   "moderate": true,
   "package-manager": "auto",
-  "report": true
+  "report-type": "full"
 }
