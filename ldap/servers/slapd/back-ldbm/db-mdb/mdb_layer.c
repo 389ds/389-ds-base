@@ -2845,13 +2845,13 @@ dbmdb_public_private_close(struct ldbminfo *li, dbi_env_t **env, dbi_db_t **db)
         dbmdb_public_db_op(*db, NULL, DBI_OP_CLOSE, NULL, NULL);
         *db = NULL;
     }
-    if (ctx) {
-        dbmdb_ctx_close(ctx);
-        if (env) {
-            *env = NULL;
+    if (env) {
+        if (ctx && ctx->env == (MDB_env*)*env) {
+            /* Close through dbmdb_ctx_close to handle the disorderly shutdown marker */
+            dbmdb_ctx_close(ctx);
+        } else if (env && *env) {
+            mdb_env_close((MDB_env *)*env);
         }
-    } else if (env && *env) {
-        mdb_env_close((MDB_env *)*env);
         *env = NULL;
     }
     shutdown_mdbtxn();

@@ -41,6 +41,13 @@
 
 #define TXN_COMMIT_INTERVAL 5000
 
+/* Record with DISORDERLY_SHUTDOWN_KEY is added in dbinames at startup and removed
+ * before closing the database. It is used to detect disorderly shutdown
+ * and recompute the changelog RUV
+ */
+#define DISORDERLY_SHUTDOWN_KEY "."  /* Should have exactly 1 char */
+#define IS_DISORDERLY_SHUTDOWN_KEY(key) (key.mv_size == 1 && \
+                                         ((char*)(key.mv_data))[0] == *DISORDERLY_SHUTDOWN_KEY)
 
 /* Helper to read/write info file */
 typedef struct {
@@ -123,6 +130,13 @@ static void twalk_cb(const void *nodep, VISIT which, int depth)
 
 #endif
 
+static inline void __attribute__((always_inline))
+set_disorderly_record(MDB_val *key, MDB_val *data)
+{
+    key->mv_data = DISORDERLY_SHUTDOWN_KEY;
+    key->mv_size = 1;
+    *data = *key;
+}
 
 /*
  * Rules:
@@ -391,6 +405,7 @@ dbmdb_open_all_files(dbmdb_ctx_t *ctx, backend *be)
     char *special_names[] = { ID2ENTRY, LDBM_PARENTID_STR, LDBM_ENTRYRDN_STR, LDBM_ANCESTORID_STR, BE_CHANGELOG_FILE, NULL };
     dbmdb_dbi_t *sn_dbis[(sizeof special_names) / sizeof special_names[0]] = {0};
     ldbm_instance *inst = be ? ((ldbm_instance *)be->be_instance_info) : NULL;
+    bool disorderly_shutdown = false;
     int *valid_slots = NULL;
     errinfo_t errinfo = {0};
     char **vlv_list = NULL;
@@ -457,7 +472,10 @@ dbmdb_open_all_files(dbmdb_ctx_t *ctx, backend *be)
     TST(MDB_CURSOR_OPEN(octx.txn, ctx->dbinames_dbi, &cur));
     TST(MDB_CURSOR_GET(cur, &key, &data, MDB_FIRST));
     while (rc == 0) {
-        if (((char*)(key.mv_data))[key.mv_size-1]) {
+        if (IS_DISORDERLY_SHUTDOWN_KEY(key)) {
+            /* Not a database name but the disorderly shutdown marker */
+            disorderly_shutdown = true;
+        } else if (((char*)(key.mv_data))[key.mv_size-1]) {
             slapi_log_error(SLAPI_LOG_ERR, "dbmdb_open_all_files", "unexpected non NUL terminated key in __DBNAMES database.\n");
         } else {
             dbistate_t *st = data.mv_data;
@@ -472,6 +490,22 @@ dbmdb_open_all_files(dbmdb_ctx_t *ctx, backend *be)
     if (rc == MDB_NOTFOUND)
         rc =  0;
 
+    /*
+     * Only check/set the marker when the environment is opened (be == NULL):
+     * the per backend calls would otherwise find the marker set by the
+     * environment opening and always report a disorderly shutdown.
+     */
+    if (rc == 0 && !be) {
+        if (disorderly_shutdown) {
+            slapi_log_err(SLAPI_LOG_NOTICE, "dbmdb_open_all_files",
+                          "Detected Disorderly Shutdown last time Directory Server was running.\n");
+            /* Set disorderly flag so that changelog RUV get recomputed */
+            slapi_disorderly_shutdown(PR_TRUE);
+        } else if (!ctx->readonly) {
+            set_disorderly_record(&key, &data);
+            TST(MDB_PUT(octx.txn, ctx->dbinames_dbi, &key, &data, 0));
+        }
+    }
     if (be) {
         for (i=0; special_names[i]; i++) {
             TST(add_dbi(&octx, be, special_names[i], ctxflags));
@@ -794,6 +828,33 @@ void dbmdb_ctx_close(dbmdb_ctx_t *ctx)
          */
     }
     if (ctx->env) {
+        MDB_val key = {0};
+        MDB_val data = {0};
+        MDB_txn *txn = NULL;
+        int rc = 0;
+        /*
+         * Remove the DISORDERLY_SHUTDOWN record (ignoring errors)
+         * unless a disorderly shutdown was detected and this is not the
+         * server shutdown (i.e. an offline tool, or an intermediate close
+         * within the server): the marker must survive until the server
+         * handles it (the replication plugin recomputes the RUV).
+         */
+        bool keep_marker = slapi_disorderly_shutdown(PR_FALSE) && !g_get_shutdown() &&
+                           !ctx->clear_disorderly_marker;
+        set_disorderly_record(&key, &data);
+        if (keep_marker) {
+            slapi_log_err(SLAPI_LOG_INFO, "dbmdb_ctx_close",
+                          "Keeping the disorderly shutdown marker until the server handles it.\n");
+        } else if (TXN_BEGIN(ctx->env, NULL, 0, &txn) == 0) {
+            rc = MDB_DEL(txn, ctx->dbinames_dbi, &key, NULL);
+            if (rc == 0) {
+                /* txn is freed by mdb_txn_commit even if it fails */
+                (void) TXN_COMMIT(txn);
+            } else {
+                TXN_ABORT(txn);
+            }
+        }
+        ctx->clear_disorderly_marker = false;
         dbmdb_set_is_env_open(false);
         mdb_env_close(ctx->env);
         ctx->env = NULL;
