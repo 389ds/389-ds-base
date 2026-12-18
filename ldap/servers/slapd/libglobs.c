@@ -2176,11 +2176,16 @@ pc_t g_pc = {
 };
 static struct snmp_vars_t global_snmp_vars; /* snmp var used if not a worker thread */
 
-/* Get worker thread context from thread specific data */
+/*
+ * Get worker thread context from thread specific data
+ * (NULL if the calling thread is not a worker thread)
+ * tinfo_key_ready is set once and never cleared: the worker threads still
+ * running during shutdown keep using their own context until they exit.
+ */
 pc_tinfo_t *
 g_get_thread_info()
 {
-    if (g_pc.snmp.threads) {
+    if (slapi_atomic_load_32(&g_pc.tinfo_key_ready, __ATOMIC_ACQUIRE)) {
         return pthread_getspecific(g_pc.tinfo_key);
     }
     return NULL;

@@ -569,7 +569,7 @@ op_thread_set_threads_number(int threadsnumber)
     pthread_mutex_lock(&g_pc.snmp.mutex);
     oldnbthreads = g_pc.snmp.nbthreads;
     oldthreads = g_pc.snmp.threads;
-    if (threadsnumber>0 && !g_pc.shutdown) {
+    if (threadsnumber>0 && !slapi_atomic_load_32(&g_pc.shutdown, __ATOMIC_ACQUIRE)) {
         g_pc.snmp.threads = (pc_tinfo_t **) slapi_ch_calloc(threadsnumber+1, sizeof(pc_tinfo_t*));
         if (oldthreads) {
             len = min(oldnbthreads, threadsnumber)+1;
@@ -619,12 +619,15 @@ op_thread_set_threads_number(int threadsnumber)
                  * being removed: flag it like the others, but do not try to
                  * join ourself.  It leaves the pool once the current
                  * operation is completed.
+                 * But detach it to avoid leaking the thread exit code slot
                  */
-                if (!pthread_equal(tinfo->tid, pthread_self())) {
+                if (pthread_equal(tinfo->tid, pthread_self())) {
+                    pthread_detach(pthread_self());
+                } else {
                     tids[nbtids++] = tinfo->tid;
                 }
                 pthread_mutex_lock(&tinfo->mutex);
-                tinfo->closing = 1;
+                slapi_atomic_store_32(&tinfo->closing, 1, __ATOMIC_RELEASE);
                 pthread_cond_signal(&tinfo->cv);
                 pthread_mutex_unlock(&tinfo->mutex);
             }
@@ -635,13 +638,18 @@ op_thread_set_threads_number(int threadsnumber)
         }
         slapi_ch_free((void**)&tids);
     }
-    /* lets reset hwm statistics */
-    pthread_mutex_lock(&g_pc.snmp.mutex);
-    g_pc.waiting_threads.hwm = 0;
-    g_pc.busy_threads.hwm = 0;
-    g_pc.waiting_jobs.hwm = 0;
-    g_pc.jobs_free_list.hwm = 0;
-    pthread_mutex_unlock(&g_pc.snmp.mutex);
+    /*
+     * Lets reset hwm statistics.
+     * Under g_pc.mutex like the list updates (ll_link_* maintain hwm), and
+     * to the current size rather than 0 so that a peak is never lower than
+     * the value it bounds.
+     */
+    pthread_mutex_lock(&g_pc.mutex);
+    g_pc.waiting_threads.hwm = g_pc.waiting_threads.size;
+    g_pc.busy_threads.hwm = g_pc.busy_threads.size;
+    g_pc.waiting_jobs.hwm = g_pc.waiting_jobs.size;
+    g_pc.jobs_free_list.hwm = g_pc.jobs_free_list.size;
+    pthread_mutex_unlock(&g_pc.mutex);
     pthread_mutex_unlock(&mutex);
     slapi_ch_free((void**)&oldthreads);
 }
@@ -712,6 +720,7 @@ init_op_threads(int32_t threadnumber)
                       rc, strerror(rc));
         exit(-1);
     }
+    slapi_atomic_store_32(&g_pc.tinfo_key_ready, 1, __ATOMIC_RELEASE);
     g_pc.nbcpus = util_get_capped_hardware_threads(1, MAX_THREADS);
     op_thread_set_threads_number(threadnumber);
 }
@@ -1315,13 +1324,33 @@ connection_wait_for_new_work(Slapi_PBlock *pb, pc_tinfo_t *tinfo)
         }
         pthread_mutex_unlock(&tinfo->mutex);
         pthread_mutex_lock(&g_pc.mutex);
+        if (tinfo->conn) {
+            /*
+             * add_work_q picked this thread and assigned it a job in the
+             * window where no lock was held: process that job first.
+             * (add_work_q sets tinfo->conn while holding g_pc.mutex, so
+             * reading it here is safe; only this thread clears it)
+             */
+            pthread_mutex_unlock(&g_pc.mutex);
+            pthread_mutex_lock(&tinfo->mutex);
+            continue;
+        }
         if (ll_is_empty(&g_pc.waiting_jobs)) {
-            /* And nothing either in the global queue ==> lets wait. */
+            /*
+             * And nothing either in the global queue ==> lets wait.
+             * tinfo->conn is NULL and cannot change while g_pc.mutex is
+             * held: a thread in the waiting list never has a pending job.
+             */
             ll_unlink(&tinfo->q);
             ll_link_after(&g_pc.waiting_threads.h, &tinfo->q);
             pthread_mutex_unlock(&g_pc.mutex);
             pthread_mutex_lock(&tinfo->mutex);
-            if (tinfo->conn) {
+            /*
+             * Recheck both predicates: a job assignment or a closing
+             * request signaled while tinfo->mutex was released would
+             * otherwise be missed and the thread would sleep forever.
+             */
+            if (tinfo->conn || tinfo->closing) {
                 continue;
             }
             pthread_cond_wait(&tinfo->cv, &tinfo->mutex);
@@ -1342,12 +1371,18 @@ connection_wait_for_new_work(Slapi_PBlock *pb, pc_tinfo_t *tinfo)
         job->data = NULL;
         ((job_t *)job)->op_stack = NULL;
         ll_unlink(job);
-        ll_link_after(&g_pc.jobs_free_list.h, job);
-        if (g_pc.jobs_free_waiters > 0) {
-            /* A listener thread is held back waiting for this slot */
-            pthread_cond_signal(&g_pc.jobs_free_cv);
+        if (((job_t *)job)->overflow) {
+            /* Not one of the preallocated slots (see add_work_q) */
+            pthread_mutex_unlock(&g_pc.mutex);
+            slapi_ch_free((void **)&job);
+        } else {
+            ll_link_after(&g_pc.jobs_free_list.h, job);
+            if (g_pc.jobs_free_waiters > 0) {
+                /* A listener thread is held back waiting for this slot */
+                pthread_cond_signal(&g_pc.jobs_free_cv);
+            }
+            pthread_mutex_unlock(&g_pc.mutex);
         }
-        pthread_mutex_unlock(&g_pc.mutex);
         pthread_mutex_lock(&(conn->c_mutex));
         connection_set_new_op_in_pb(pb, conn, op_stack_obj);
         pthread_mutex_unlock(&(conn->c_mutex));
@@ -1820,7 +1855,7 @@ connection_read_operation(Connection *conn, Operation *op, ber_tag_t *tag, int *
                 /* Did we time out ? */
                 if (0 == ret) {
                     /* We timed out, should the server shutdown ? */
-                    if (g_pc.shutdown) {
+                    if (slapi_atomic_load_32(&g_pc.shutdown, __ATOMIC_ACQUIRE)) {
                         ret = CONN_SHUTDOWN;
                         goto done;
                     }
@@ -2179,7 +2214,15 @@ connection_threadmain(void *arg)
         bool read_handed_off = false;
         bool starttls_operation = false;
 
-        if (tinfo->closing) {
+        /*
+         * A retiring worker (thread number decreased) first processes the
+         * requests already buffered for the connection it owns: once the
+         * connection is back in the poll set, nothing would trigger their
+         * processing because the data is no longer pending on the socket.
+         * On server shutdown, leave immediately.
+         */
+        if (slapi_atomic_load_32(&tinfo->closing, __ATOMIC_ACQUIRE) &&
+            (!more_data || slapi_atomic_load_32(&g_pc.shutdown, __ATOMIC_ACQUIRE))) {
             slapi_log_err(SLAPI_LOG_TRACE, "connection_threadmain",
                           "op_thread received shutdown signal\n");
             if (thread_turbo_flag || more_data) {
@@ -2187,6 +2230,8 @@ connection_threadmain(void *arg)
                  * This thread is still the owner of 'conn': give it back to
                  * the listener before leaving, otherwise nobody would ever
                  * read from that connection again.
+                 * (Without buffered data, the client next request will
+                 * make the socket readable)
                  */
                 slapi_log_err(SLAPI_LOG_CONNS, "connection_threadmain",
                               "conn %" PRIu64 " released by a closing worker thread - "
@@ -2735,6 +2780,9 @@ connection_activity(Connection *conn, int maxthreads)
  * Either directly to an idle worker, or, if they are all busy, through the
  * job queue.  When the job queue is full too, the listener thread is held
  * back (flow control) until a slot frees up.
+ * A worker thread (handing off buffered requests) is never held back: it
+ * may be the only one able to free a slot, so it would wait forever.  It
+ * queues an extra job allocated beyond the preallocated slots instead.
  */
 
 static void
@@ -2757,38 +2805,53 @@ add_work_q(work_q_item *wqitem, struct Slapi_op_stack *op_stack_obj)
             tinfo = elmt->data;
             ll_unlink(elmt);
             ll_link_before(&g_pc.busy_threads.h, elmt);
-            pthread_mutex_unlock(&g_pc.mutex);
 #ifdef USDT
             /* Snapshot before the handoff: the worker may recycle the
              * operation and zero o_opid before the probe fires. */
             uint64_t probe_connid = wqitem->c_connid;
             int probe_opid = op_stack_obj->op->o_opid;
 #endif
+            /*
+             * Keep g_pc.mutex until the job is assigned (lock order:
+             * g_pc.mutex then tinfo->mutex):
+             *  - tinfo cannot be freed meanwhile: its destructor has to
+             *    take g_pc.mutex to unlink it before freeing it.
+             *  - the worker cannot put itself back in the waiting list
+             *    (where another producer could pick it and overwrite
+             *    the job) without seeing that a job is assigned.
+             */
             pthread_mutex_lock(&tinfo->mutex);
             if (tinfo->closing) {
                 /*
-                 * The thread decided to exit between the moment we picked it
-                 * from the waiting list and now: it would never process the
-                 * job.  Leave it in the busy list (its context destructor
+                 * The thread is exiting and would never process the job.
+                 * Leave it in the busy list (its context destructor
                  * unlinks it) and look for another worker.
                  */
                 pthread_mutex_unlock(&tinfo->mutex);
-                pthread_mutex_lock(&g_pc.mutex);
                 continue;
             }
             tinfo->op_stack = op_stack_obj;
             tinfo->conn = wqitem;
             pthread_cond_signal(&tinfo->cv);
             pthread_mutex_unlock(&tinfo->mutex);
+            pthread_mutex_unlock(&g_pc.mutex);
 #ifdef USDT
             STAP_PROBE3(ns-slapd, work_q__enqueue, probe_connid, probe_opid, 0);
 #endif
             return;
         }
-        if (!ll_is_empty(&g_pc.jobs_free_list)) {
+        if (!ll_is_empty(&g_pc.jobs_free_list) || g_get_thread_info() != NULL) {
             /* No threads are available ==> Queue the job */
-            elmt = g_pc.jobs_free_list.h.next;
-            ll_unlink(elmt);
+            if (!ll_is_empty(&g_pc.jobs_free_list)) {
+                elmt = g_pc.jobs_free_list.h.next;
+                ll_unlink(elmt);
+            } else {
+                /* Called by a worker thread: never wait for a free slot */
+                job_t *job = (job_t *)slapi_ch_calloc(1, sizeof(job_t));
+                job->overflow = 1;
+                elmt = &job->ll;
+                ll_init(elmt, NULL);
+            }
             elmt->data = wqitem;
             ((job_t *)elmt)->op_stack = op_stack_obj;
             ll_link_before(&g_pc.waiting_jobs.h, elmt);
@@ -2877,9 +2940,7 @@ op_thread_cleanup()
     slapi_log_err(SLAPI_LOG_INFO, "op_thread_cleanup",
                   "slapd shutting down - signaling operation threads\n");
 
-    pthread_mutex_lock(&g_pc.mutex);
-    g_pc.shutdown = 1;
-    pthread_mutex_unlock(&g_pc.mutex);
+    slapi_atomic_store_32(&g_pc.shutdown, 1, __ATOMIC_RELEASE);
     op_thread_set_threads_number(0);
 }
 
@@ -2904,6 +2965,9 @@ connection_post_shutdown_cleanup()
         job->data = NULL;
         ((job_t *)job)->op_stack = NULL;
         ll_unlink(job);
+        if (((job_t *)job)->overflow) {
+            slapi_ch_free((void **)&job);
+        }
         if (stack_obj) {
             operation_free(&stack_obj->op, NULL);
             slapi_ch_free((void **)&stack_obj);

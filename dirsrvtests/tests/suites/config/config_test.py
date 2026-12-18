@@ -885,18 +885,34 @@ def get_pstack(pid):
                          stderr=subprocess.STDOUT, encoding='utf-8')
     return str(res.stdout)
 
-def check_number_of_threads(cfgnbthreads, monitor, pid):
-    monresults = monitor.get_threads_dict()
-    # Add waitingthreads and busythreads
-    waiting = int(monresults['waitingthreads'][0])
-    busy = int(monresults['busythreads'][0])
-    log.info(f'Number of threads: configured={cfgnbthreads} waiting={waiting} busy={busy}')
+def check_number_of_threads(cfgnbthreads, monitor, pid, timeout=30):
+    """Wait until the number of worker threads converges to cfgnbthreads.
 
-    monnbthreads = waiting + busy
+    The worker that handles the nsslapd-threadnumber modify may be one of
+    the removed workers: it only exits after the result has been sent, so
+    the count may be briefly higher than configured.  Poll with a deadline
+    but still require the exact count so that a stuck worker fails the test.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        monresults = monitor.get_threads_dict()
+        # Add waitingthreads and busythreads
+        waiting = int(monresults['waitingthreads'][0])
+        busy = int(monresults['busythreads'][0])
+        log.info(f'Number of threads: configured={cfgnbthreads} waiting={waiting} busy={busy}')
+        monnbthreads = waiting + busy
+        if monnbthreads == cfgnbthreads or time.monotonic() > deadline:
+            break
+        time.sleep(0.5)
     assert monnbthreads == cfgnbthreads
+
     if os.path.isfile(PSTACK_CMD):
-        pstackresult = get_pstack(pid)
-        assert pstackresult.count('connection_threadmain') == cfgnbthreads
+        while True:
+            nbthreads = get_pstack(pid).count('connection_threadmain')
+            if nbthreads == cfgnbthreads or time.monotonic() > deadline:
+                break
+            time.sleep(0.5)
+        assert nbthreads == cfgnbthreads
     else:
         log.info('pstack is not installed ==> skipping pstack test.')
 
@@ -943,7 +959,7 @@ def test_changing_threadnumber(topo):
     check_number_of_threads(40, monitor, pid)
 
     config.replace(cfgattr, '10');
-    # No need to wait here (threads are closed before config change result is returned)
+    # The worker handling the modify may still be exiting: check_number_of_threads polls
     check_number_of_threads(10, monitor, pid)
 
     config.replace(cfgattr, cfgnbthreads);

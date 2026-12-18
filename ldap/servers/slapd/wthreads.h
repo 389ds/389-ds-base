@@ -35,10 +35,13 @@ typedef struct ll_head_t {
  * A queued job. 'll' must stay first so that a ll_list_t taken off
  * waiting_jobs/jobs_free_list can be cast back to the enclosing job.
  * ll.data is the connection, op_stack the operation prepared for it.
+ * overflow is set on the jobs allocated beyond the preallocated job slots
+ * (see add_work_q): they are freed instead of being recycled.
  */
 typedef struct {
     ll_list_t ll;
     struct Slapi_op_stack *op_stack;
+    int overflow;
 } job_t;
 
 /* Worker thread context */
@@ -75,6 +78,7 @@ typedef struct {
     int shutdown;
     int nbcpus;
     pthread_key_t tinfo_key;
+    int tinfo_key_ready;         /* Set (atomically) once tinfo_key is created */
     void (*threadnumber_cb)(int);
     void (*getstats_cb)(op_thread_stats_t*);
     struct {
