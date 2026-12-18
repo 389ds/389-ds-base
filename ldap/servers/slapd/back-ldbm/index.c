@@ -885,7 +885,9 @@ index_read(
     back_txn *txn,
     int *err)
 {
-    return index_read_ext(be, type, indextype, val, txn, err, NULL);
+    /* One-shot lookups call this wrapper. They pass err as an output
+     * parameter. Keep any error that the caller already set. */
+    return index_read_ext(be, (char *)type, indextype, val, txn, err, NULL);
 }
 
 /*
@@ -925,6 +927,18 @@ index_read_ext_allids(
     int is_and = 0;
     unsigned int ai_flags = 0;
 
+    /* A database error from another branch of the same filter stays set.
+     * If it is cleared, a failed candidate list build becomes a silent and
+     * wrong empty result. Only negative database errors are fatal. Positive
+     * values are LDAP limit results or NEW_IDL_* input flags. */
+    if (*err < 0 && *err != DB_NOTFOUND) {
+        slapi_log_err(SLAPI_LOG_TRACE, "index_read_ext_allids",
+                      "propagating error %d for %s\n", *err, type);
+        if (unindexed != NULL) {
+            *unindexed = 0;
+        }
+        return idl_alloc(0);
+    }
     *err = 0;
 
     if (unindexed != NULL)
@@ -976,10 +990,15 @@ index_read_ext_allids(
             /* return an empty list */
             return idl_alloc(0);
         } else if (rc) { /* failure */
+            *err = rc;
             return idl_alloc(0);
         } else { /* success */
             rc = idl_append_extend(&idl, id);
             if (rc) { /* failure */
+                /* Keep the failure visible to the caller. ENOMEM is
+                 * positive, but the propagation checks treat only negative
+                 * database errors as fatal. Report it as a database error. */
+                *err = DB_RUNRECOVERY;
                 return idl_alloc(0);
             }
             return idl;
@@ -1067,7 +1086,7 @@ index_read_ext_allids(
         if (*err == DB_LOCK_DEADLOCK) {
             ldbm_nasty("index_read_ext_allids", "index read retrying transaction", 1045, *err);
             slapi_log_err(SLAPI_LOG_BACKLDBM, "index_read_ext_allids",
-                          "DBI_RC_RETRY on retry %d/%d for %s\n",
+                          "DB_LOCK_DEADLOCK on retry %d/%d for %s\n",
                           retry_count + 1, IDL_FETCH_RETRY_COUNT, basetype);
             if (NULL != db_txn) {
                 /* Only the caller can retry its own transaction */
@@ -1346,7 +1365,7 @@ int
 get_suffix_key(Slapi_Backend *be, struct _back_info_index_key *info)
 {
     struct berval bv;
-    int err;
+    int err = 0;
     IDList *idl = NULL;
     ID id;
     int rc = 0;
@@ -1436,6 +1455,15 @@ index_range_read_ext(
         return NULL;
     }
 
+    /* A database error from another branch of the same filter stays set.
+     * If it is cleared, a failed candidate list build becomes a silent and
+     * wrong empty result. Only negative database errors are fatal. Positive
+     * values are LDAP limit results or NEW_IDL_* input flags. */
+    if (*err < 0 && *err != DB_NOTFOUND) {
+        slapi_log_err(SLAPI_LOG_TRACE, "index_range_read_ext",
+                      "propagating error %d for %s\n", *err, type);
+        return idl_alloc(0);
+    }
     *err = 0;
 
     prefix = index_index2prefix(indextype);
@@ -1571,7 +1599,7 @@ index_range_read_ext(
                 if (DB_NOTFOUND == *err) {
                     /* There are no keys in the index so we should return no candidates. */
                     *err = 0;
-                    idl = NULL;
+                    idl = idl_alloc(0);
                     slapi_ch_free((void **)&realbuf);
                     dbc->c_close(dbc);
                     goto error;
@@ -1580,6 +1608,10 @@ index_range_read_ext(
                     slapi_log_err(SLAPI_LOG_ERR,
                                   "index_range_read_ext", "(%s,%s) seek to end of index file err %i\n",
                                   type, prefix, *err);
+                    idl = idl_alloc(0);
+                    slapi_ch_free((void **)&realbuf);
+                    dbc->c_close(dbc);
+                    goto error;
                 }
             } else if (DBTcmp(&upperkey, &cur_key, ai->ai_key_cmp_fn) > 0) {
                 DBT_FREE_PAYLOAD(upperkey);
@@ -1706,7 +1738,7 @@ index_range_read_ext(
             }
             ldbm_nasty("index_range_read_ext", "Retrying range fetch", 1091, *err);
             slapi_log_err(SLAPI_LOG_BACKLDBM, "index_range_read_ext",
-                          "DBI_RC_RETRY on range fetch retry %d/%d for %s\n",
+                          "DB_LOCK_DEADLOCK on range fetch retry %d/%d for %s\n",
                           retry_count + 1, IDL_FETCH_RETRY_COUNT, type);
             if (retry_count + 1 < IDL_FETCH_RETRY_COUNT) {
                 ldbm_fetch_retry_sleep(retry_count);
@@ -1795,6 +1827,13 @@ index_range_read_ext(
             }
             if (retry_count == IDL_FETCH_RETRY_COUNT) {
                 ldbm_nasty("index_range_read_ext", "Retry count exceeded", 1095, *err);
+                /* Keep the error and drop the partial list. Stop the walk
+                 * so the caller reports the failure, as the new-IDL path
+                 * does. */
+                idl_free(&tmp);
+                idl_free(&idl);
+                idl = idl_alloc(0);
+                break;
             }
             if (!tmp) {
                 if (slapi_is_loglevel_set(LDAP_DEBUG_TRACE)) {
