@@ -554,7 +554,9 @@ extensible_candidates(
 
                                 strncpy(key_str, key[0]->bv_val, lenght_str);
                                 key_str[lenght_str] = '\0';
-                                slapi_log_err(SLAPI_LOG_FILTER, "extensible_candidates", "=> idl (%s) = (%d)\n", key_str, idl3->b_ids[0]);
+                                slapi_log_err(SLAPI_LOG_FILTER, "extensible_candidates",
+                                              "=> idl (%s) = (%d)\n", key_str,
+                                              (idl3 && idl3->b_nids > 0) ? idl3->b_ids[0] : -1);
                             }
                             if (unindexed) {
                                 int pr_idx = -1;
@@ -584,6 +586,12 @@ extensible_candidates(
                             }
                             if (idl2 == NULL)
                                 break; /* look no further */
+                            if (*err < 0 && *err != DBI_RC_NOTFOUND) {
+                                /* A failed index read makes all later keys
+                                 * unusable. Keep the error so the search
+                                 * fails. Do not return a partial result. */
+                                break;
+                            }
                         }
                         if (idl == NULL) {
                             idl = idl2;
@@ -866,6 +874,7 @@ list_candidates(
             if (f == f_head) {
                 idl = idl_allids(be);
                 idl_set_insert_idl(idl_set, idl);
+                idl = NULL;
             }
             /*
              * Not the first filter - good! Get the indexed type out.
