@@ -113,8 +113,6 @@ ldbm_back_init(Slapi_PBlock *pb)
                            (void *)ldbm_back_start);
     rc |= slapi_pblock_set(pb, SLAPI_PLUGIN_DB_SEQ_FN,
                            (void *)ldbm_back_seq);
-    rc |= slapi_pblock_set(pb, SLAPI_PLUGIN_DB_RMDB_FN,
-                           (void *)ldbm_back_rmdb);
     rc |= slapi_pblock_set(pb, SLAPI_PLUGIN_DB_LDIF2DB_FN,
                            (void *)ldbm_back_ldif2ldbm);
     rc |= slapi_pblock_set(pb, SLAPI_PLUGIN_DB_DB2LDIF_FN,
