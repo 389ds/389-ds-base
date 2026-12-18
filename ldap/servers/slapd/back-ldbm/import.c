@@ -196,7 +196,7 @@ import_reenable_backend_after_restore(ImportJob *job, backend *be)
     IndexInfo *index = job->index_list;
 
     while (index != NULL) {
-        index->ai->ai_indexmask &= ~INDEX_OFFLINE;
+        attrinfo_clear_reindex_pending(index->ai);
         index = index->next;
     }
     slapi_mtn_be_enable(be);

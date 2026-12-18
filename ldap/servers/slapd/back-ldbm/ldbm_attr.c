@@ -1,6 +1,6 @@
 /** BEGIN COPYRIGHT BLOCK
  * Copyright (C) 2001 Sun Microsystems, Inc. Used by permission.
- * Copyright (C) 2005 Red Hat, Inc.
+ * Copyright (C) 2026 Red Hat, Inc.
  * All rights reserved.
  *
  * License: GPL (version 3 or any later version).
@@ -10,6 +10,8 @@
 #ifdef HAVE_CONFIG_H
 #include <config.h>
 #endif
+
+#include <stdbool.h>
 
 /* attr.c - backend routines for dealing with attributes */
 
@@ -39,6 +41,48 @@ attrinfo_new()
 }
 
 void
+attrinfo_begin_reindex(struct attrinfo *ai, int rebuild_mask)
+{
+    if (ai == NULL || rebuild_mask == 0) {
+        return;
+    }
+    /* Allow index_addordel to write keys for types this reindex job rebuilds.
+     * Pending stays set for other types until the job finishes. */
+    ai->ai_index_pending &= ~rebuild_mask;
+}
+
+void
+attrinfo_clear_reindex_pending(struct attrinfo *ai)
+{
+    int rebuilt;
+
+    if (ai == NULL) {
+        return;
+    }
+    rebuilt = ai->ai_indexmask & INDEX_ANY;
+    ai->ai_indexmask &= ~INDEX_OFFLINE;
+    ai->ai_index_pending &= ~rebuilt;
+}
+
+int
+attrinfo_apply_partial_reindex_mask(backend *be, const char *attr_type, int type_mask)
+{
+    struct attrinfo *ai = NULL;
+
+    if (attr_type == NULL || type_mask == 0) {
+        return -1;
+    }
+    ainfo_get(be, (char *)attr_type, &ai);
+    if (ai == NULL) {
+        return -1;
+    }
+    /* Online partial reindex: narrow types without attr_index_config/ainfo_dup,
+     * so ai_idlistinfo and other shared fields stay valid for search threads. */
+    ai->ai_indexmask = (ai->ai_indexmask & ~INDEX_ANY) | type_mask;
+    return 0;
+}
+
+void
 attrinfo_delete_idlistinfo(DataList **idlinfo_dl)
 {
     if (idlinfo_dl && *idlinfo_dl) {
@@ -56,6 +100,7 @@ attrinfo_delete(struct attrinfo **pp)
         slapi_ch_free((void **)&((*pp)->ai_type));
         charray_free((*pp)->ai_index_rules);
         slapi_ch_free((void **)&((*pp)->ai_attrcrypt));
+        slapi_ch_free((void **)&((*pp)->ai_substr_lens));
         attr_done(&((*pp)->ai_sattr));
         attrinfo_delete_idlistinfo(&(*pp)->ai_idlistinfo);
         if ((*pp)->ai_dblayer) {
@@ -112,7 +157,7 @@ attrinfo_delete_from_tree(backend *be, struct attrinfo *ai)
  * Called when a duplicate "index" line is encountered.
  *
  * returns 1 => original from init code, indexmask updated
- *       2 => original not from init code, warn the user
+ *         2 => original not from init code, warn the user
  *
  * Hard coded to return a 1 always...
  *
@@ -125,27 +170,58 @@ ainfo_dup(
 {
     struct attrinfo *a = (struct attrinfo *)val1;
     struct attrinfo *b = (struct attrinfo *)val2;
+    int old_mask = a->ai_indexmask;
+    int old_configured = old_mask & INDEX_ANY;
+    int new_configured;
 
     /* merge duplicate indexing information */
     if (b->ai_indexmask == 0 || b->ai_indexmask == INDEX_OFFLINE) {
         a->ai_indexmask = INDEX_OFFLINE; /* turns off all indexes */
+        a->ai_index_pending = 0;
         charray_free(a->ai_index_rules);
         a->ai_index_rules = NULL;
     }
-    a->ai_indexmask |= b->ai_indexmask;
+    a->ai_indexmask = (a->ai_indexmask & ~INDEX_ANY) | b->ai_indexmask;
+    new_configured = a->ai_indexmask & INDEX_ANY;
+    /* Newly enabled types, or types still awaiting reindex, stay pending;
+     * other configured types remain searchable/updatable. */
+    a->ai_index_pending &= new_configured;
+    a->ai_index_pending |= (new_configured & ~old_configured);
+    /* Merge the index rules */
     if (b->ai_indexmask & INDEX_RULES) {
         charray_merge(&a->ai_index_rules, b->ai_index_rules, 1);
     }
-    /* free the old idlistinfo from a - transfer the list from b to a */
-    attrinfo_delete_idlistinfo(&a->ai_idlistinfo);
-    a->ai_idlistinfo = b->ai_idlistinfo;
-    b->ai_idlistinfo = NULL;
+    /* Transfer idlist scan limit config only when the new entry defines it */
+    if (b->ai_idlistinfo) {
+        attrinfo_delete_idlistinfo(&a->ai_idlistinfo);
+        a->ai_idlistinfo = b->ai_idlistinfo;
+        b->ai_idlistinfo = NULL;
+    }
 
     /* copy cmp functions and substr lengths */
     a->ai_key_cmp_fn = b->ai_key_cmp_fn;
     a->ai_dup_cmp_fn = b->ai_dup_cmp_fn;
     if (b->ai_substr_lens) {
         size_t substrlen = sizeof(int) * INDEX_SUBSTRLEN;
+        bool substr_changed = false;
+
+        if (new_configured & INDEX_SUB) {
+            if (a->ai_substr_lens == NULL) {
+                for (size_t i = 0; i < INDEX_SUBSTRLEN; i++) {
+                    if (b->ai_substr_lens[i] != 0) {
+                        substr_changed = true;
+                        break;
+                    }
+                }
+            } else if (memcmp(a->ai_substr_lens, b->ai_substr_lens, substrlen) != 0) {
+                substr_changed = true;
+            }
+            if (substr_changed) {
+                a->ai_index_pending |= INDEX_SUB;
+            }
+        }
+
+        slapi_ch_free((void **)&a->ai_substr_lens);
         a->ai_substr_lens = (int *)slapi_ch_calloc(1, substrlen);
         memcpy(a->ai_substr_lens, b->ai_substr_lens, substrlen);
     }

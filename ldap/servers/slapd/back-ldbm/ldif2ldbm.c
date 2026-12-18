@@ -219,17 +219,47 @@ ldbm_back_ldbm2index(Slapi_PBlock *pb)
  * e.g.,
  * -tuid:eq,pres
  * -tuid:sub:2.1.15.17.blah
+ *
+ * Returns 0 on success, -1 if a type list was given but no requested type
+ * is configured for the attribute.
  */
+static int
+db2index_index_type_mask(const char *type)
+{
+    if (strcasecmp(type, "pres") == 0) {
+        return INDEX_PRESENCE;
+    }
+    if (strcasecmp(type, "eq") == 0) {
+        return INDEX_EQUALITY;
+    }
+    if (strcasecmp(type, "approx") == 0) {
+        return INDEX_APPROX;
+    }
+    if (strcasecmp(type, "subtree") == 0) {
+        return INDEX_SUBTREE;
+    }
+    if (strcasecmp(type, "sub") == 0) {
+        return INDEX_SUB;
+    }
+    return 0;
+}
+
 int
 db2index_add_indexed_attr(backend *be, char *attrString)
 {
     char *iptr = NULL;
     char *mptr = NULL;
-    Slapi_Entry *e;
+    Slapi_Entry *e = NULL;
     struct berval *vals[2];
     struct berval val;
     char *ptr;
     char *next;
+    struct attrinfo *ai = NULL;
+    int configured = 0;
+    int ntypes = 0;
+    int rebuild_mask = 0;
+    char saved;
+    int rc = 0;
 
     vals[0] = &val;
     vals[1] = NULL;
@@ -237,46 +267,94 @@ db2index_add_indexed_attr(backend *be, char *attrString)
     if (NULL == (iptr = strchr(attrString, ':'))) {
         return (0);
     }
-    e = slapi_entry_alloc();
+
+    saved = iptr[0];
+    iptr[0] = '\0';
+    ainfo_get(be, attrString + 1, &ai);
+    if (ai != NULL) {
+        configured = ai->ai_indexmask & INDEX_ANY;
+    }
+    iptr[0] = saved;
+
     iptr[0] = '\0';
     iptr++;
 
-    /* set the index name */
-    val.bv_val = attrString + 1;
-    val.bv_len = strlen(attrString);
-    /* bv_val is copied into the entry. */
-    slapi_entry_add_values(e, "cn", vals);
+    {
+        char *typespec = slapi_ch_strdup(iptr);
+        char *typespec_next = NULL;
 
-    if (NULL != (mptr = strchr(iptr, ':'))) {
+        for (ptr = strtok_r(typespec, ", ", &typespec_next);
+             ptr;
+             ptr = strtok_r(NULL, ", ", &typespec_next)) {
+            int typemask = db2index_index_type_mask(ptr);
+
+            if (typemask == 0) {
+                slapi_log_err(SLAPI_LOG_WARNING, "db2index_add_indexed_attr",
+                              "Unknown index type \"%s\" for attribute %s (ignored)\n",
+                              ptr, attrString + 1);
+                continue;
+            }
+            if (ai == NULL || !(configured & typemask)) {
+                slapi_log_err(SLAPI_LOG_WARNING, "db2index_add_indexed_attr",
+                              "Index type \"%s\" is not configured for attribute %s (ignored)\n",
+                              ptr, attrString + 1);
+                continue;
+            }
+            rebuild_mask |= typemask;
+            ntypes++;
+        }
+        slapi_ch_free_string(&typespec);
+    }
+
+    if (ntypes == 0) {
+        slapi_log_err(SLAPI_LOG_ERR, "db2index_add_indexed_attr",
+                      "No configured index types to rebuild for attribute %s\n",
+                      attrString + 1);
+        return -1;
+    }
+
+    mptr = strchr(iptr, ':');
+    if (mptr != NULL) {
         mptr[0] = '\0';
         mptr++;
     }
 
-    /* set the index type */
+    /* Types only (online reindex tasks): update the mask in place and leave
+     * ai_idlistinfo and other attrinfo fields untouched for active readers. */
+    if (mptr == NULL) {
+        return attrinfo_apply_partial_reindex_mask(be, attrString + 1, rebuild_mask);
+    }
+
+    e = slapi_entry_alloc();
+    val.bv_val = attrString + 1;
+    val.bv_len = strlen(attrString);
+    slapi_entry_add_values(e, "cn", vals);
+
     for (ptr = strtok_r(iptr, ", ", &next);
+         ptr;
+         ptr = strtok_r(NULL, ", ", &next)) {
+        int typemask = db2index_index_type_mask(ptr);
+
+        if (typemask == 0 || !(rebuild_mask & typemask)) {
+            continue;
+        }
+        val.bv_val = ptr;
+        val.bv_len = strlen(ptr);
+        slapi_entry_add_values(e, "nsIndexType", vals);
+    }
+
+    for (ptr = strtok_r(mptr, ", ", &next);
          ptr;
          ptr = strtok_r(NULL, ", ", &next)) {
         val.bv_val = ptr;
         val.bv_len = strlen(ptr);
-        /* bv_val is copied into the entry. */
-        slapi_entry_add_values(e, "nsIndexType", vals);
-    }
-
-    if (NULL != mptr) {
-        for (ptr = strtok_r(mptr, ", ", &next);
-             ptr;
-             ptr = strtok_r(NULL, ", ", &next)) {
-            val.bv_val = ptr;
-            val.bv_len = strlen(ptr);
-            /* bv_val is copied into the entry. */
-            slapi_entry_add_values(e, "nsMatchingRule", vals);
-        }
+        slapi_entry_add_values(e, "nsMatchingRule", vals);
     }
 
     attr_index_config(be, "from db2index()", 0, e, 0, 0, NULL);
     slapi_entry_free(e);
 
-    return (0);
+    return rc;
 }
 
 /*
