@@ -337,25 +337,14 @@ auc_pre_search(Slapi_PBlock *pb)
     /* Check access control if all the above parsing went OK.
      * Skip this for the root DN. */
     if (aucctrl && (ldapcode == LDAP_SUCCESS) && !isroot) {
-        char dn[128];
-        Slapi_Entry *feature = NULL;
-
         /* Fetch the feature entry and see if the requestor is allowed access. */
-        PR_snprintf(dn, sizeof(dn), "dn: oid=%s,cn=features,cn=config", AUC_OID);
-        if ((feature = slapi_str2entry(dn, 0)) != NULL) {
-            char *dummy_attr = "1.1";
+        ldapcode = slapi_check_feature_access(pb, AUC_OID, SLAPI_ACL_READ);
 
-            ldapcode = slapi_access_allowed(pb, feature, dummy_attr, NULL, SLAPI_ACL_READ);
-        }
-
-        /* If the feature entry does not exist, deny use of the control.  Only
-         * the root DN will be allowed to use the control in this case. */
-        if ((feature == NULL) || (ldapcode != LDAP_SUCCESS)) {
+        /* No access to the feature entry: deny the request. */
+        if (ldapcode != LDAP_SUCCESS) {
             ldapcode = LDAP_INSUFFICIENT_ACCESS;
             ldaperrtext = "Insufficient access rights to use the account usability request control";
         }
-
-        slapi_entry_free(feature);
     }
 
     if (ldapcode != LDAP_SUCCESS) {

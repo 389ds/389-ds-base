@@ -30,24 +30,13 @@ sync_feature_allowed(Slapi_PBlock *pb)
 
     slapi_pblock_get(pb, SLAPI_REQUESTOR_ISROOT, &isroot);
     if (!isroot) {
-        char *dn;
-        Slapi_Entry *feature = NULL;
-
         /* Fetch the feature entry and see if the requestor is allowed access. */
-        dn = slapi_ch_smprintf("dn: oid=%s,cn=features,cn=config", LDAP_CONTROL_SYNC);
-        if ((feature = slapi_str2entry(dn, 0)) != NULL) {
-            char *dummy_attr = "1.1";
+        ldapcode = slapi_check_feature_access(pb, LDAP_CONTROL_SYNC, SLAPI_ACL_READ);
 
-            ldapcode = slapi_access_allowed(pb, feature, dummy_attr, NULL, SLAPI_ACL_READ);
-        }
-
-        /* If the feature entry does not exist, deny use of the control.  Only
-         * the root DN will be allowed to use the control in this case. */
-        if ((feature == NULL) || (ldapcode != LDAP_SUCCESS)) {
+        /* No access to the feature entry: deny the request. */
+        if (ldapcode != LDAP_SUCCESS) {
             ldapcode = LDAP_INSUFFICIENT_ACCESS;
         }
-        slapi_ch_free((void **)&dn);
-        slapi_entry_free(feature);
     }
     return (ldapcode);
 }

@@ -64,6 +64,13 @@ static const char *internal_entries[] =
         "cn: VLV Request Control\n"
         "aci: (targetattr != \"aci\")(version 3.0; acl \"VLV Request Control\"; allow( read, search, compare, proxy ) userdn = \"ldap:///all\";)\n",
 
+        "dn:oid=1.2.840.113556.1.4.473,cn=features,cn=config\n"
+        "objectclass:top\n"
+        "objectclass:directoryServerFeature\n"
+        "oid:1.2.840.113556.1.4.473\n"
+        "cn: Sort Request Control\n"
+        "aci: (targetattr != \"aci\")(version 3.0; acl \"Sort Request Control\"; allow( read, search, compare ) userdn = \"ldap:///anyone\";)\n",
+
         "dn:oid=" EXTOP_BULK_IMPORT_START_OID ",cn=features,cn=config\n"
         "objectclass:top\n"
         "objectclass:directoryServerFeature\n"
