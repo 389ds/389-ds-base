@@ -74,7 +74,7 @@ ifeq ($(COCKPIT_ON), 1)
 	npm ci > /dev/null
 ifndef SKIP_AUDIT_CI
 	cd src/cockpit/389-console; \
-	npx --yes audit-ci
+	npx --yes audit-ci@^8 --config audit-ci.json
 endif
 endif
 

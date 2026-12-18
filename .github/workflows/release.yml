@@ -10,7 +10,7 @@ on:
         description: Specify tag to generate a tarball
         required: true
       skip-audit-ci:
-        description: Skip npx --yes audit-ci
+        description: Skip npx --yes audit-ci@^8
         type: boolean
         default: false
 
