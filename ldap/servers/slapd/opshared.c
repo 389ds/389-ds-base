@@ -497,7 +497,9 @@ op_shared_search(Slapi_PBlock *pb, int send_result)
         /* no specific backend was requested, use the mapping tree */
         errorbuf[0] = '\0';
         err_code = slapi_mapping_tree_select_all(pb, be_list, referral_list, errorbuf, sizeof(errorbuf));
-        if (((err_code != LDAP_SUCCESS) && (err_code != LDAP_OPERATIONS_ERROR) && (err_code != LDAP_REFERRAL)) || ((err_code == LDAP_OPERATIONS_ERROR) && (be_list[0] == NULL))) {
+        if (((err_code != LDAP_SUCCESS) && (err_code != LDAP_OPERATIONS_ERROR) && (err_code != LDAP_REFERRAL)) ||
+            ((err_code == LDAP_OPERATIONS_ERROR) &&
+             ((be_list[0] == NULL) || operation_is_flag_set(operation, OP_FLAG_SEARCH_ONE_MAPPING_NODE)))) {
             send_ldap_result(pb, err_code, NULL, errorbuf, 0, NULL);
             rc = -1;
             goto free_and_return;
