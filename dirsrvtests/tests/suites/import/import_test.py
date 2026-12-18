@@ -604,6 +604,10 @@ def test_entry_with_escaped_characters_fails_to_import_and_index(topo, _import_c
         3. Operation successful
         4. Operation successful
     """
+    # Only inspect messages logged by this test; the module-scoped
+    # instance may already contain errors from earlier tests.
+    errlog = topo.standalone.errlog
+    errlog_offset = os.path.getsize(errlog)
     # Import the example data from ldif
     _import_offline(topo, 10)
     count = 0
@@ -617,8 +621,10 @@ def test_entry_with_escaped_characters_fails_to_import_and_index(topo, _import_c
     topo.standalone.db2index(bename="userroot")
     topo.standalone.start()
     # Should not return error.
-    assert not topo.standalone.searchErrorsLog('error')
-    assert not topo.standalone.searchErrorsLog('foreman fifo error')
+    time.sleep(1)
+    with open(errlog, errors='replace') as logfile:
+        logfile.seek(errlog_offset)
+        assert 'error' not in logfile.read()
 
 
 def test_import_perf_after_failure(topo):

@@ -18,6 +18,8 @@ RPMBUILD_OPTIONS += $(if $(filter 1, $(BUNDLE_JEMALLOC)),--with bundle_jemalloc,
 JEMALLOC_URL ?= $(shell rpmspec $(RPMBUILD_OPTIONS) -P $(RPMBUILD)/SPECS/389-ds-base.spec | awk '/^Source3:/ {print $$2}')
 JEMALLOC_TARBALL ?= $(shell basename "$(JEMALLOC_URL)")
 
+BDB ?= 0
+RPMBUILD_OPTIONS += $(if $(filter 1, $(BDB)),--with bdb,--without bdb)
 BUNDLE_LIBDB ?= 0
 RPMBUILD_OPTIONS += $(if $(filter 1, $(BUNDLE_LIBDB)),--with bundle_libdb,--without bundle_libdb)
 # LIBDB tarball was generated from
@@ -27,7 +29,7 @@ LIBDB_URL ?= $(shell rpmspec $(RPMBUILD_OPTIONS) -P $(RPMBUILD)/SPECS/389-ds-bas
 LIBDB_TARBALL ?= $(shell basename "$(LIBDB_URL)")
 
 # Check if BUNDLE_BDBREADERS is enabled.
-BUNDLE_BDBREADERS = $(shell ./rpm/is-robdb-used $(BUNDLE_LIBDB))
+BUNDLE_BDBREADERS = $(if $(filter 1, $(BDB)),$(shell ./rpm/is-robdb-used $(BUNDLE_LIBDB)),0)
 RPMBUILD_OPTIONS += $(if $(filter 1, $(BUNDLE_BDBREADERS)),--with libbdb_ro,--without libbdb_ro)
 
 

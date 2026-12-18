@@ -73,7 +73,7 @@ jobs:
         if: matrix.language == 'c-cpp'
         run: |
           set -o pipefail
-          (autoreconf -fvi && ./configure) 2>&1 | tee codeql-build.log
+          (autoreconf -fvi && ./configure --enable-bdb) 2>&1 | tee codeql-build.log
 
       - name: Build
         if: matrix.language == 'c-cpp'

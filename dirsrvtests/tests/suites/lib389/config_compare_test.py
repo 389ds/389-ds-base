@@ -13,8 +13,7 @@ from contextlib import suppress
 from test389.topologies import topology_i2
 from lib389.config import Config
 from lib389.dseldif import DSEldif
-from lib389.cli_ctl.dblib import get_bdb_impl_status
-from lib389._constants import BDB_IMPL_STATUS
+from lib389.cli_ctl.dblib import is_bdb_supported
 
 pytestmark = pytest.mark.tier1
 
@@ -56,6 +55,8 @@ def set_db_type_and_state(topology_i2, request):
     """
     inst = topology_i2.ins.get('standalone1')
     dbtype,state = request.param.split(',')
+    if dbtype == 'bdb' and not is_bdb_supported():
+        pytest.skip("This build does not support writable BDB")
     inst.stop()
     becfgdn = 'cn=config,cn=ldbm database,cn=plugins,cn=config'
     becfgattr = 'nsslapd-backend-implement'
@@ -73,7 +74,6 @@ def set_db_type_and_state(topology_i2, request):
     return (dbtype,state)
 
 
-@pytest.mark.skipif(get_bdb_impl_status() == BDB_IMPL_STATUS.READ_ONLY, reason="This test cannot run if bdb is read-only")
 def test_get_db_lib(request, topology_i2, set_db_type_and_state):
     """
     Check that get_db_lib() returns the configured database type.

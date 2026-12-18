@@ -187,6 +187,7 @@ endif
 ldaplib = @ldaplib@
 ldaplib_defs = @ldaplib_defs@
 
+if WITH_BDB
 if WITH_LIBBDB_RO
 DB_LINK =  @db_lib@ -llmdb
 else
@@ -195,6 +196,9 @@ DB_LINK = -llmdb
 else
 DB_LINK = @db_lib@ -ldb-@db_libver@ -llmdb
 endif
+endif
+else
+DB_LINK = -llmdb
 endif
 DB_INC = @db_inc@
 DB_IMPL = libback-ldbm.la
@@ -1240,6 +1244,7 @@ libslapd_la_LDFLAGS = $(AM_LDFLAGS) $(SLAPD_LDFLAGS)
 #------------------------
 # libback-bdb
 #------------------------
+if WITH_BDB
 DB_BDB_SRCS = \
 	@db_bdb_srcdir@/bdb_config.c \
 	@db_bdb_srcdir@/bdb_instance_config.c \
@@ -1274,6 +1279,9 @@ else
   # db-bdb sources are compiled within libback-ldbm.so
   DB_BDB_WITHIN_BACKLDBM = $(DB_BDB_SRCS)
 endif
+endif
+else
+DB_BDB_WITHIN_BACKLDBM =
 endif
 
 clean-bdb-ro-src:

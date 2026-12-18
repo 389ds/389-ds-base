@@ -702,7 +702,13 @@ struct ldbminfo
 #define LI_BDB_IMPL         0x20
 #define LI_LMDB_IMPL        0x40
 
-#define LI_DEFAULT_IMPL_FLAG  LI_BDB_IMPL /* the default is BDB for now */
+#ifdef ENABLE_BDB
+#define LI_DEFAULT_IMPL_FLAG  LI_BDB_IMPL
+#define LI_DEFAULT_IMPL       BDB_IMPL
+#else
+#define LI_DEFAULT_IMPL_FLAG  LI_LMDB_IMPL
+#define LI_DEFAULT_IMPL       LMDB_IMPL
+#endif
 
 typedef enum {
     BTXNACT_INDEX_ADD,            /* data is a index_update_t */
