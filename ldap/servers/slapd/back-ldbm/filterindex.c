@@ -556,6 +556,12 @@ extensible_candidates(
                             }
                             if (idl2 == NULL)
                                 break; /* look no further */
+                            if (*err < 0 && *err != DBI_RC_NOTFOUND) {
+                                /* A failed index read makes all later keys
+                                 * unusable. Keep the error so the search
+                                 * fails. Do not return a partial result. */
+                                break;
+                            }
                         }
                         if (idl == NULL) {
                             idl = idl2;
@@ -835,6 +841,7 @@ list_candidates(
             if (f == f_head) {
                 idl = idl_allids(be);
                 idl_set_insert_idl(idl_set, idl);
+                idl = NULL;
             }
             /*
              * Not the first filter - good! Get the indexed type out.
