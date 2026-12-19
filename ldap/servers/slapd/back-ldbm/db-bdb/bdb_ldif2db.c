@@ -2315,7 +2315,7 @@ bdb_upgradedb(Slapi_PBlock *pb)
                     inst = (ldbm_instance *)object_get_data(inst_obj2);
                     instance_set_not_busy(inst);
                 }
-                if (inst_obj2 && inst_obj2 != inst_obj)
+                if (inst_obj2)
                     object_release(inst_obj2);
                 object_release(inst_obj);
                 return -1;

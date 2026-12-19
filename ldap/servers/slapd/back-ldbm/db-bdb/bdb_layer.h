@@ -43,6 +43,9 @@ typedef struct bdb_db_env
     int bdb_priv_flags;
     pthread_mutex_t bdb_thread_count_lock; /* lock for thread_count_cv */
     pthread_cond_t bdb_thread_count_cv;    /* condition variable for housekeeping thread shutdown */
+    PRBool bdb_compacting;                 /* protected by bdb_thread_count_lock */
+    PRBool bdb_schedule_compaction;        /* set before starting the checkpoint thread */
+    PRBool bdb_scheduled_compaction_running; /* protected by li_config_mutex */
     PRInt32 bdb_thread_count;              /* Tells us how many threads are running,
                                             * used to figure out when they're all stopped */
 } bdb_db_env;
@@ -103,6 +106,9 @@ typedef struct bdb_config
                                       * used to determine if we delete the mpool */
     u_int32_t bdb_deadlock_policy; /* i.e. the atype to DB_ENV->lock_detect in bdb_deadlock_threadmain */
     int bdb_compactdb_interval;       /* interval to execute compact id2entry dbs */
+    time_t bdb_compact_due;           /* monotonic deadline, survives online restore, under li_config_mutex */
+    PRBool bdb_compact_ready;        /* plugin startup complete, under li_config_mutex */
+    bdb_db_env *bdb_compact_env;      /* open environment eligible for compaction, under li_config_mutex */
     char *bdb_compactdb_time;         /* time of day to execute compact id2entry dbs */
     uint64_t bdb_compactdb_starttime; /* the time the interval was started */
 } bdb_config;
@@ -110,6 +116,8 @@ typedef struct bdb_config
 int bdb_init(struct ldbminfo *li, config_info *config_array);
 
 int bdb_close(struct ldbminfo *li, int flags);
+void bdb_compact_stop(struct ldbminfo *li);
+void bdb_compact_start_due_locked(struct ldbminfo *li, bdb_db_env *env);
 int bdb_start(struct ldbminfo *li, int flags);
 int bdb_instance_start(backend *be, int flags);
 int bdb_backup(struct ldbminfo *li, char *dest_dir, Slapi_Task *task);
@@ -121,7 +129,7 @@ int bdb_db_size(Slapi_PBlock *pb);
 int bdb_upgradedb(Slapi_PBlock *pb);
 int bdb_upgradednformat(Slapi_PBlock *pb);
 int bdb_upgradeddformat(Slapi_PBlock *pb);
-int bdb_do_compact(struct ldbminfo *li, PRBool just_changelog);
+int bdb_do_compact(struct ldbminfo *li, PRBool just_changelog, PRBool *started);
 int bdb_restore(struct ldbminfo *li, char *src_dir, Slapi_Task *task);
 int bdb_cleanup(struct ldbminfo *li);
 int bdb_txn_begin(struct ldbminfo *li, back_txnid parent_txn, back_txn *txn, PRBool use_lock);

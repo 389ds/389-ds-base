@@ -642,6 +642,7 @@ struct ldbminfo
     Objset *li_instance_set;    /* A set containing the ldbm instances. */
 
     PRLock *li_config_mutex;
+    unsigned int li_online_restores; /* Under li_config_mutex, until all restored suffixes reopen. */
 
     /* There are times when we need a pointer to the ldbm database
      * plugin, so we will store a pointer to it here.  Examples of
@@ -793,6 +794,11 @@ typedef struct ldbm_instance
     int inst_flags;           /* see above */
 
     PRLock *inst_config_mutex;
+    enum {
+        BDB_COMPACTION_CLOSED,
+        BDB_COMPACTION_AVAILABLE,
+        BDB_COMPACTION_ACTIVE
+    } inst_bdb_compaction; /* protected by inst_config_mutex */
     Slapi_Counter *inst_ref_count; /* Keeps track of how many operations
                                     * are currently using this instance */
     char *inst_dir_name;           /* The name of the directory in the db

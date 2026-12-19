@@ -87,6 +87,7 @@ static int bdb_count_dbfiles_in_dir(char *directory, int *count, int recurse);
 static int bdb_override_libdb_functions(void);
 static int bdb_locks_monitoring_threadmain(void *param);
 static int bdb_force_checkpoint(struct ldbminfo *li);
+static int bdb_compact_sweep(struct ldbminfo *li, PRBool just_changelog);
 static int bdb_force_logrenewal(struct ldbminfo *li);
 static int bdb_log_flush_threadmain(void *param);
 static int bdb_delete_transaction_logs(const char *log_dir);
@@ -105,7 +106,6 @@ static int trans_batch_txn_max_sleep = 50;
 static PRBool log_flush_thread = PR_FALSE;
 static int txn_in_progress_count = 0;
 static int *txn_log_flush_pending = NULL;
-static PRBool compaction_scheduled = PR_FALSE;
 
 static pthread_mutex_t sync_txn_log_flush;
 static pthread_cond_t sync_txn_log_flush_done;
@@ -113,7 +113,8 @@ static pthread_cond_t sync_txn_log_do_flush;
 
 
 static int bdb_db_remove_ex(bdb_db_env *env, char const path[], char const dbName[], PRBool use_lock);
-static int bdb_db_compact_one_db(DB *db, ldbm_instance *inst);
+static int bdb_txn_begin_ext(struct ldbminfo *li, back_txnid parent_txn, back_txn *txn,
+                             PRBool use_lock, PRBool force_nowait);
 static int bdb_restore_file_check(struct ldbminfo *li);
 
 #define MEGABYTE (1024 * 1024)
@@ -969,6 +970,10 @@ bdb_start(struct ldbminfo *li, int dbmode)
     int open_flags = 0;
 
     PR_ASSERT(NULL != li);
+    /* Recovery can change dbmode to NORMAL. Only the running server's
+     * normal and restore environments admit compaction. */
+    const PRBool online_env = li->li_instance_set && !(dbmode & DBLAYER_NO_DBTHREADS_MODE) &&
+                              (dbmode & (DBLAYER_NORMAL_MODE | DBLAYER_RESTORE_MASK | DBLAYER_CLEAN_RECOVER_MODE));
 
     conf = (bdb_config *)li->li_dblayer_config;
     priv = li->li_dblayer_private;
@@ -1294,6 +1299,7 @@ bdb_start(struct ldbminfo *li, int dbmode)
 
             /* if dblayer_close then bdb_start is called,
                this flag is set */
+            pEnv->bdb_schedule_compaction = online_env;
             conf->bdb_stop_threads = 0;
             if (0 != (return_value = bdb_start_deadlock_thread(li))) {
                 return return_value;
@@ -1349,6 +1355,11 @@ bdb_start(struct ldbminfo *li, int dbmode)
                         "Opening database environment (%s) failed. err=%d: %s\n",
                         region_dir, return_value, dblayer_strerror(return_value));
             }
+        } else if (online_env) {
+            /* A log-free restore can reopen online without starting housekeeping. */
+            PR_Lock(li->li_config_mutex);
+            conf->bdb_compact_env = pEnv;
+            PR_Unlock(li->li_config_mutex);
         }
         return return_value;
     }
@@ -1775,6 +1786,11 @@ bdb_instance_start(backend *be, int mode)
 errout:
     if (inst_dirp != inst_dir)
         slapi_ch_free_string(&inst_dirp);
+    if (return_value == 0 && (mode & DBLAYER_NORMAL_MODE) && inst->inst_config_mutex) {
+        PR_Lock(inst->inst_config_mutex);
+        inst->inst_bdb_compaction = BDB_COMPACTION_AVAILABLE;
+        PR_Unlock(inst->inst_config_mutex);
+    }
     return return_value;
 }
 
@@ -1997,7 +2013,9 @@ bdb_get_aux_id2entry_ext(backend *be, DB **ppDB, DB_ENV **ppEnv, char **path, in
         goto done;
     }
     conf = (bdb_config *)slapi_ch_calloc(1, sizeof(bdb_config));
+    PR_Lock(li->li_config_mutex);
     memcpy(conf, oconf, sizeof(bdb_config));
+    PR_Unlock(li->li_config_mutex);
     conf->bdb_spin_count = 0;
 
     inst_dirp = dblayer_get_full_inst_dir(li, inst, inst_dir, MAXPATHLEN);
@@ -2302,6 +2320,7 @@ bdb_close(struct ldbminfo *li, int dbmode)
     int return_value = 0;
     int shutdown = g_get_shutdown();
 
+    bdb_compact_stop(li);
     bdb_pre_close(li);
 
     /*
@@ -2650,60 +2669,195 @@ bdb_db_remove(bdb_db_env *env, char const path[], char const dbName[])
     return (bdb_db_remove_ex(env, path, dbName, PR_TRUE));
 }
 
-static int
-bdb_db_compact_one_db(DB *db, ldbm_instance *inst)
+/* Caller holds li_config_mutex. Restore reopens the environment before its suffixes. */
+static bdb_db_env *
+bdb_compact_acquire_env_locked(struct ldbminfo *li)
 {
-    DBTYPE type;
-    int rc = 0;
-    back_txn txn;
-    DB_COMPACT c_data = {0};
+    bdb_db_env *claimed = NULL;
 
-    rc = db->get_type(db, &type);
-    if (rc) {
-        slapi_log_err(SLAPI_LOG_ERR, "bdb_db_compact_one_db",
-                      "compactdb: failed to determine db type for %s: db error - %d %s\n",
-                      inst->inst_name, rc, db_strerror(rc));
-        return rc;
-    }
-
-    rc = dblayer_txn_begin(inst->inst_be, NULL, &txn);
-    if (rc) {
-        slapi_log_err(SLAPI_LOG_ERR, "bdb_db_compact_one_db", "compactdb: transaction begin failed: %d\n", rc);
-        return rc;
-    }
-    /*
-     * https://docs.oracle.com/cd/E17275_01/html/api_reference/C/BDB-C_APIReference.pdf
-     * "DB_FREELIST_ONLY
-     * Do no page compaction, only returning pages to the filesystem that are already free and at the end
-     * of the file. This flag must be set if the database is a Hash access method database."
-     *
-     */
-
-    uint32_t compact_flags = DB_FREE_SPACE;
-    if (type == DB_HASH) {
-        compact_flags |= DB_FREELIST_ONLY;
-    }
-    rc = db->compact(db, txn.back_txn_txn, NULL /*start*/, NULL /*stop*/,
-                     &c_data, compact_flags, NULL /*end*/);
-    if (rc) {
-        slapi_log_err(SLAPI_LOG_ERR, "bdb_db_compact_one_db",
-                      "compactdb: failed to compact %s; db error - %d %s\n",
-                      inst->inst_name, rc, db_strerror(rc));
-        if ((rc = dblayer_txn_abort(inst->inst_be, &txn))) {
-            slapi_log_err(SLAPI_LOG_ERR, "bdb_db_compact_one_db", "compactdb: failed to abort txn (%s) db error - %d %s\n",
-                          inst->inst_name, rc, db_strerror(rc));
+    bdb_db_env *env = BDB_CONFIG(li)->bdb_compact_env;
+    if (env && !li->li_online_restores) {
+        pthread_mutex_lock(&env->bdb_thread_count_lock);
+        if (!env->bdb_compacting) {
+            env->bdb_compacting = PR_TRUE;
+            claimed = env;
         }
-    } else {
-        slapi_log_err(SLAPI_LOG_NOTICE, "bdb_db_compact_one_db",
-                      "compactdb: compact %s - %d pages freed\n",
-                      inst->inst_name, c_data.compact_pages_free);
-        if ((rc = dblayer_txn_commit(inst->inst_be, &txn))) {
-            slapi_log_err(SLAPI_LOG_ERR, "bdb_db_compact_one_db", "compactdb: failed to commit txn (%s) db error - %d %s\n",
-                          inst->inst_name, rc, db_strerror(rc));
-        }
+        pthread_mutex_unlock(&env->bdb_thread_count_lock);
     }
+    return claimed;
+}
 
+static void
+bdb_compact_release_env(bdb_db_env *env)
+{
+    pthread_mutex_lock(&env->bdb_thread_count_lock);
+    env->bdb_compacting = PR_FALSE;
+    pthread_cond_broadcast(&env->bdb_thread_count_cv);
+    pthread_mutex_unlock(&env->bdb_thread_count_lock);
+}
+
+void
+bdb_compact_stop(struct ldbminfo *li)
+{
+    PR_Lock(li->li_config_mutex);
+    bdb_db_env *env = BDB_CONFIG(li)->bdb_compact_env;
+    BDB_CONFIG(li)->bdb_compact_env = NULL;
+    PR_Unlock(li->li_config_mutex);
+
+    /* A suffix added after restore reserved the other suffixes shares this
+     * environment too. Drain any sweep before closing the first DB handle. */
+    if (env) {
+        pthread_mutex_lock(&env->bdb_thread_count_lock);
+        while (env->bdb_compacting) {
+            pthread_cond_wait(&env->bdb_thread_count_cv, &env->bdb_thread_count_lock);
+        }
+        pthread_mutex_unlock(&env->bdb_thread_count_lock);
+    }
+}
+
+static int
+bdb_compact_reserve_instance(ldbm_instance *inst)
+{
+    int rc = EBUSY;
+
+    /* Deletion, import and restore claim BUSY before closing the handles.
+     * During online restore BUSY is temporarily cleared to restart the
+     * environment, while the suffix itself is still closed. */
+    PR_Lock(inst->inst_config_mutex);
+    if (!is_instance_busy(inst) && inst->inst_bdb_compaction == BDB_COMPACTION_AVAILABLE) {
+        inst->inst_bdb_compaction = BDB_COMPACTION_ACTIVE;
+        rc = 0;
+    }
+    PR_Unlock(inst->inst_config_mutex);
     return rc;
+}
+
+static void
+bdb_compact_release_instance(ldbm_instance *inst)
+{
+    PR_Lock(inst->inst_config_mutex);
+    inst->inst_bdb_compaction = BDB_COMPACTION_AVAILABLE;
+    PR_Unlock(inst->inst_config_mutex);
+}
+
+static int
+bdb_compact_txn_begin(ldbm_instance *inst, back_txn *txn)
+{
+    struct ldbminfo *li = inst->inst_li;
+    PRBool lock_inside = DBLOCK_INSIDE_TXN(li);
+    PRBool lock_first = !lock_inside && SERIALLOCK(li);
+    int rc;
+
+    /* Match the lock order used by dblayer_txn_begin and its commit/abort. */
+    if (lock_first) {
+        dblayer_lock_backend(inst->inst_be);
+    }
+    rc = bdb_txn_begin_ext(li, NULL, txn, PR_TRUE, PR_TRUE);
+    if (rc && lock_first) {
+        dblayer_unlock_backend(inst->inst_be);
+    } else if (!rc && lock_inside && SERIALLOCK(li)) {
+        dblayer_lock_backend(inst->inst_be);
+    }
+    return rc;
+}
+
+static int
+bdb_compact_error(ldbm_instance *inst, const char *file, const char *operation, int attempt, int rc)
+{
+    slapi_log_err(SLAPI_LOG_ERR, "bdb_db_compact_one_db",
+                  "compactdb: %s %s/%s (attempt %d): %d %s\n",
+                  operation, inst->inst_name, file, attempt, rc, db_strerror(rc));
+    return rc;
+}
+
+static int
+bdb_db_compact_one_db(ldbm_instance *inst, PRBool changelog, int *first_conflict)
+{
+    const char *filename = changelog ? BDB_CL_FILENAME : ID2ENTRY LDBM_FILENAME_SUFFIX;
+
+    if (changelog) {
+        dbi_db_t *db = NULL;
+        int rc = dblayer_get_changelog(inst->inst_be, &db, 0);
+        if (rc == ENOENT || rc == DB_NOTFOUND) {
+            return 0; /* This suffix has no changelog. */
+        }
+        if (rc) {
+            slapi_log_err(SLAPI_LOG_ERR, "bdb_db_compact_one_db",
+                          "compactdb: failed to open %s/%s: %d %s\n",
+                          inst->inst_name, filename, rc, db_strerror(rc));
+            return rc;
+        }
+    }
+    slapi_log_err(SLAPI_LOG_NOTICE, "bdb_do_compact", "Compacting %s: %s\n",
+                  changelog ? "Replication Changelog" : "DB", inst->inst_name);
+
+    for (int attempt = 1; attempt <= RETRY_TIMES; attempt++) {
+        DBTYPE type;
+        DB_COMPACT stats = {0};
+        back_txn txn = {0};
+
+        if (g_get_shutdown()) {
+            return bdb_compact_error(inst, filename, "canceled compaction of", attempt, ECANCELED);
+        }
+        int rc = bdb_compact_txn_begin(inst, &txn);
+        if (rc) {
+            return bdb_compact_error(inst, filename, "transaction begin failed for", attempt, rc);
+        }
+        /* Replication may have replaced the changelog since the last attempt. */
+        if (changelog) {
+            PR_Lock(inst->inst_handle_list_mutex);
+        }
+        DB *db = changelog ? inst->inst_changelog : inst->inst_id2entry;
+        int type_rc = db ? db->get_type(db, &type) : 0;
+        PRBool attempted = db && !type_rc;
+        if (attempted) {
+            /* Hash databases can return only pages already on the freelist. */
+            uint32_t flags = DB_FREE_SPACE | (type == DB_HASH ? DB_FREELIST_ONLY : 0);
+            rc = db->compact(db, txn.back_txn_txn, NULL, NULL, &stats, flags, NULL);
+        }
+        if (changelog) {
+            PR_Unlock(inst->inst_handle_list_mutex);
+        }
+        if (attempted && !rc) {
+            rc = dblayer_txn_commit(inst->inst_be, &txn);
+            if (rc) {
+                return bdb_compact_error(inst, filename, "failed to commit txn for", attempt, rc);
+            }
+            slapi_log_err(SLAPI_LOG_NOTICE, "bdb_db_compact_one_db",
+                          "compactdb: compact %s/%s - %u pages freed\n",
+                          inst->inst_name, filename, stats.compact_pages_free);
+            return 0;
+        }
+
+        if (type_rc) {
+            bdb_compact_error(inst, filename, "failed to determine db type for", attempt, type_rc);
+        }
+        int abort_rc = dblayer_txn_abort(inst->inst_be, &txn);
+        if (abort_rc) {
+            return bdb_compact_error(inst, filename, "failed to abort txn for", attempt, abort_rc);
+        }
+        if (!attempted) {
+            return type_rc; /* A removed changelog needs no work. */
+        }
+
+        PRBool conflict = rc == DB_LOCK_DEADLOCK;
+#ifdef DB_LOCK_NOTGRANTED
+        conflict |= rc == DB_LOCK_NOTGRANTED;
+#endif
+        if (!conflict || attempt == RETRY_TIMES) {
+            bdb_compact_error(inst, filename, "failed to compact", attempt, rc);
+            if (!conflict) {
+                return rc;
+            }
+            if (!*first_conflict) {
+                *first_conflict = rc;
+            }
+            break; /* Continue the sweep after exhausting retries on this file. */
+        }
+        /* Abort released the writer monitor so the competing writer can finish. */
+        DS_Sleep(PR_MillisecondsToInterval(DBLAYER_SLEEP_INTERVAL));
+    }
+    return 0;
 }
 
 #define DBLAYER_CACHE_DELAY PR_MillisecondsToInterval(250)
@@ -2842,6 +2996,13 @@ bdb_rm_db_file(backend *be, struct attrinfo *a, PRBool use_lock, int no_force_ch
 int
 bdb_txn_begin(struct ldbminfo *li, back_txnid parent_txn, back_txn *txn, PRBool use_lock)
 {
+    return bdb_txn_begin_ext(li, parent_txn, txn, use_lock, PR_FALSE);
+}
+
+static int
+bdb_txn_begin_ext(struct ldbminfo *li, back_txnid parent_txn, back_txn *txn,
+                  PRBool use_lock, PRBool force_nowait)
+{
     int return_value = -1;
     bdb_config *conf = NULL;
     dblayer_private *priv = NULL;
@@ -2875,7 +3036,6 @@ bdb_txn_begin(struct ldbminfo *li, back_txnid parent_txn, back_txn *txn, PRBool 
      */
     if (pEnv && pEnv->bdb_DB_ENV && conf->bdb_enable_transactions &&
         (pEnv->bdb_openflags & DB_INIT_TXN)) {
-        int txn_begin_flags;
         DB_TXN *new_txn_back_txn_txn = NULL;
         if (use_lock)
             slapi_rwlock_rdlock(pEnv->bdb_env_lock);
@@ -2886,11 +3046,7 @@ bdb_txn_begin(struct ldbminfo *li, back_txnid parent_txn, back_txn *txn, PRBool 
                 parent_txn = par_txn_txn->back_txn_txn;
             }
         }
-        if (conf->bdb_txn_wait) {
-            txn_begin_flags = 0;
-        } else {
-            txn_begin_flags = DB_TXN_NOWAIT;
-        }
+        int txn_begin_flags = (conf->bdb_txn_wait && !force_nowait) ? 0 : DB_TXN_NOWAIT;
         return_value = TXN_BEGIN(pEnv->bdb_DB_ENV,
                                  (DB_TXN *)parent_txn,
                                  &new_txn_back_txn_txn,
@@ -3898,7 +4054,8 @@ static time_t
 bdb_get_tod_expiration(char *expire_time)
 {
     time_t todays_elapsed_time, now = time(NULL);
-    struct tm *tm_struct = localtime(&now);
+    struct tm tm_struct;
+    localtime_r(&now, &tm_struct);
     char hour_str[3] = {0};
     char min_str[3] = {0};
     char *s = expire_time;
@@ -3906,7 +4063,7 @@ bdb_get_tod_expiration(char *expire_time)
     int32_t hour, min, expiring_time;
 
     /* Get today's start time */
-    todays_elapsed_time = (tm_struct->tm_hour * 3600) + (tm_struct->tm_min * 60) + (tm_struct->tm_sec);
+    todays_elapsed_time = (tm_struct.tm_hour * 3600) + (tm_struct.tm_min * 60) + tm_struct.tm_sec;
 
     /* Get the hour and minute and calculate the expiring TOD.  The time was
      * already validated in bdb_config.c:  HH:MM */
@@ -3942,51 +4099,44 @@ bdb_get_tod_expiration(char *expire_time)
     }
 }
 
-static void
-bdb_compact(time_t when, void *arg)
+static void PR_CALLBACK
+bdb_compact_worker(void *arg)
 {
-    struct ldbminfo *li = (struct ldbminfo *)arg;
-    Object *inst_obj;
-    ldbm_instance *inst;
-    DB *db = NULL;
-    int rc = 0;
-    time_t compactdb_interval;
+    struct ldbminfo *li = arg;
+    dblayer_private *priv = li->li_dblayer_private;
+    bdb_db_env *env = priv->dblayer_env;
 
-    /*
-     * The interval may have been set to 0 (compaction disabled) after
-     * this one-shot event was already queued via slapi_eq_once_rel().
-     * Re-check the live config before doing any real work.
-     */
+    slapi_set_thread_name("bdb-compact");
+    bdb_compact_sweep(li, PR_FALSE);
+    dblayer_destroy_txn_stack();
     PR_Lock(li->li_config_mutex);
-    compactdb_interval = (time_t)BDB_CONFIG(li)->bdb_compactdb_interval;
+    env->bdb_scheduled_compaction_running = PR_FALSE;
     PR_Unlock(li->li_config_mutex);
+    /* Close drains this reservation. No backend access after releasing it. */
+    bdb_compact_release_env(env);
+}
 
-    if (compactdb_interval == 0) {
-        slapi_log_err(SLAPI_LOG_DEBUG, "bdb_compact",
-                      "database compaction skipped - auto-compaction is "
-                      "disabled (nsslapd-db-compactdb-interval: 0)\n");
-        compaction_scheduled = PR_FALSE;
+/* Called with li_config_mutex held. The worker inherits the reservation. */
+void
+bdb_compact_start_due_locked(struct ldbminfo *li, bdb_db_env *env)
+{
+    bdb_config *conf = BDB_CONFIG(li);
+    if (!conf->bdb_compact_due || slapi_current_rel_time_t() < conf->bdb_compact_due ||
+        !conf->bdb_compact_ready || conf->bdb_compact_env != env) {
         return;
     }
-
-    for (inst_obj = objset_first_obj(li->li_instance_set);
-         inst_obj;
-         inst_obj = objset_next_obj(li->li_instance_set, inst_obj))
-    {
-        inst = (ldbm_instance *)object_get_data(inst_obj);
-        rc = dblayer_get_id2entry(inst->inst_be, (dbi_db_t **)&db);
-        if (!db || rc) {
-            continue;
-        }
-        slapi_log_err(SLAPI_LOG_NOTICE, "bdb_compact", "Compacting DB start: %s\n",
-                      inst->inst_name);
-
-        /* Time to compact the DB's */
-        bdb_force_checkpoint(li);
-        bdb_do_compact(li, PR_FALSE);
-        bdb_force_checkpoint(li);
+    if (!bdb_compact_acquire_env_locked(li)) {
+        return; /* Retry on the next tick after manual compaction or restore. */
     }
-    compaction_scheduled = PR_FALSE;
+    if (PR_CreateThread(PR_USER_THREAD, bdb_compact_worker, li, PR_PRIORITY_NORMAL,
+                        PR_GLOBAL_THREAD, PR_UNJOINABLE_THREAD, SLAPD_DEFAULT_THREAD_STACKSIZE)) {
+        env->bdb_scheduled_compaction_running = PR_TRUE;
+        conf->bdb_compact_due = 0;
+    } else {
+        slapi_log_err(SLAPI_LOG_ERR, "bdb_checkpoint_threadmain",
+                      "Failed to start database compaction thread: %d\n", PR_GetError());
+        bdb_compact_release_env(env);
+    }
 }
 
 /*
@@ -4016,9 +4166,8 @@ bdb_start_checkpoint_thread(struct ldbminfo *li)
  * before all the plugins have been started which causes invalid memory reads.
  */
 static void
-bdb_write_compact_start_time(time_t when, void *arg)
+bdb_write_compact_start_time(struct ldbminfo *li)
 {
-    struct ldbminfo *li = (struct ldbminfo *)arg;
     Slapi_PBlock *mod_pb = slapi_pblock_new();
     Slapi_Mods smods;
     char start_time_str[20] = {0};
@@ -4043,6 +4192,18 @@ bdb_write_compact_start_time(time_t when, void *arg)
     }
     slapi_pblock_destroy(mod_pb);
     slapi_mods_done(&smods);
+}
+
+static void
+bdb_write_compact_start_time_event(time_t when __attribute__((unused)), void *arg)
+{
+    /* The event queue starts after all server plugins. A sweep due during
+     * startup must wait until the replication plugin has opened its changelog. */
+    struct ldbminfo *li = arg;
+    PR_Lock(li->li_config_mutex);
+    BDB_CONFIG(li)->bdb_compact_ready = PR_TRUE;
+    PR_Unlock(li->li_config_mutex);
+    bdb_write_compact_start_time(li);
 }
 
 /*
@@ -4102,8 +4263,9 @@ bdb_checkpoint_threadmain(void *param)
         /* Ok, we don't have a start time set, get the time and write it to
          * the config */
         compactdb_start_time = slapi_current_utc_time();
-        slapi_eq_once_rel(bdb_write_compact_start_time, (void *)li,
-                          slapi_current_rel_time_t() + 3);
+        if (pEnv->bdb_schedule_compaction) {
+            slapi_eq_once_rel(bdb_write_compact_start_time_event, li, slapi_current_rel_time_t() + 3);
+        }
     } else {
         /* We only adjust the compact interval, used for the timer, if we are
          * already had a preexisting time set.  This way regardless if we
@@ -4227,47 +4389,47 @@ bdb_checkpoint_threadmain(void *param)
             slapi_timespec_expire_at(checkpoint_interval, &checkpoint_expire);
         }
 
-        /* Compacting DB borrowing the timing of the log flush */
+        /* Offline tools can start the checkpoint thread without an event queue. */
+        if (!pEnv->bdb_schedule_compaction || g_get_shutdown()) {
+            continue;
+        }
 
+        bdb_config *conf = BDB_CONFIG(li);
+        PR_Lock(li->li_config_mutex);
+        compactdb_interval_update = conf->bdb_compactdb_interval;
         if (compactdb_interval_update == 0) {
-            /*
-             * Compaction is disabled. Keep compactdb_interval_orig in sync
-             * so that a future transition back to a nonzero interval is
-             * correctly detected by the != comparison below and takes
-             * effect immediately without requiring a server restart.
-             */
+            conf->bdb_compact_due = 0;
             compactdb_interval_orig = 0;
-        } else if (compactdb_interval_update != compactdb_interval_orig ||
-            (slapi_timespec_expire_check(&compactdb_expire) == TIMER_EXPIRED && !compaction_scheduled))
-        {
+        } else if (conf->bdb_compact_env == pEnv && !pEnv->bdb_scheduled_compaction_running &&
+                   (compactdb_interval_update != compactdb_interval_orig ||
+                    (!conf->bdb_compact_due && slapi_timespec_expire_check(&compactdb_expire) == TIMER_EXPIRED))) {
             time_t scheduled_time;
-            struct tm *time_info;
+            struct tm time_info;
             char buffer[80];
 
             /* Get the time in seconds when the compaction should occur */
-            PR_Lock(li->li_config_mutex);
-            compactdb_time = bdb_get_tod_expiration((char *)BDB_CONFIG(li)->bdb_compactdb_time);
-            PR_Unlock(li->li_config_mutex);
+            compactdb_time = bdb_get_tod_expiration(conf->bdb_compactdb_time);
 
             scheduled_time = slapi_current_utc_time() + compactdb_time;
-            time_info = localtime(&scheduled_time);
-            strftime(buffer, 80, "%Y-%m-%d %H:%M:%S", time_info);
+            localtime_r(&scheduled_time, &time_info);
+            strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &time_info);
             slapi_log_err(SLAPI_LOG_NOTICE, "bdb_checkpoint_threadmain",
                           "database compaction scheduled for: %s\n",
                           buffer);
 
-            /* Start compaction event */
-            compaction_scheduled = PR_TRUE;
-            slapi_eq_once_rel(bdb_compact, (void *)li, slapi_current_rel_time_t() + compactdb_time);
+            conf->bdb_compact_due = slapi_current_rel_time_t() + compactdb_time;
 
             /* reset compact interval timer */
             compactdb_interval_orig = compactdb_interval_update;
             slapi_timespec_expire_at(compactdb_interval_update, &compactdb_expire);
             /* lastly update the config */
             compactdb_start_time = slapi_current_utc_time();
-            slapi_eq_once_rel(bdb_write_compact_start_time, (void *)li,
+            slapi_eq_once_rel(bdb_write_compact_start_time_event, li,
                               slapi_current_rel_time_t() + 3);
         }
+
+        bdb_compact_start_due_locked(li, pEnv);
+        PR_Unlock(li->li_config_mutex);
     }
     slapi_log_err(SLAPI_LOG_TRACE, "bdb_checkpoint_threadmain", "Check point before leaving\n");
     rval = bdb_force_checkpoint(li);
@@ -6579,18 +6741,7 @@ bdb_get_info(Slapi_Backend *be, int cmd, void **info)
         break;
     }
     case BACK_INFO_DBENV_CLDB: {
-        ldbm_instance *inst = (ldbm_instance *) be->be_instance_info;
-        if (inst->inst_changelog) {
-            rc = 0;
-        } else {
-            DB *db;
-            rc = dblayer_get_changelog(be, (dbi_db_t **)&db, DB_CREATE);
-        }
-        if (rc == 0) {
-            *(DB **)info = inst->inst_changelog;
-        } else {
-            *(DB **)info = NULL;
-        }
+        rc = dblayer_get_changelog(be, (dbi_db_t **)info, DBOPEN_CREATE);
         break;
     }
     case BACK_INFO_CLDB_FILENAME: {
@@ -6671,9 +6822,16 @@ bdb_back_ctrl(Slapi_Backend *be, int cmd, void *info)
                 char *instancedir;
                 slapi_back_get_info(be, BACK_INFO_INSTANCE_DIR, (void **)&instancedir);
                 char *path = slapi_ch_smprintf("%s/%s", instancedir, BDB_CL_FILENAME);
-                db->close(db, 0);
-                rc = bdb_db_remove_ex((bdb_db_env *)priv->dblayer_env, path, NULL, PR_TRUE);
-                inst->inst_changelog = NULL;
+                bdb_db_env *env = priv->dblayer_env;
+                slapi_rwlock_wrlock(env->bdb_env_lock);
+                PR_Lock(inst->inst_handle_list_mutex);
+                if (db == inst->inst_changelog) {
+                    db->close(db, 0);
+                    inst->inst_changelog = NULL;
+                    rc = bdb_db_remove_ex(env, path, NULL, PR_FALSE);
+                }
+                PR_Unlock(inst->inst_handle_list_mutex);
+                slapi_rwlock_unlock(env->bdb_env_lock);
                 slapi_ch_free_string(&path);
                 slapi_ch_free_string(&instancedir);
             }
@@ -7645,26 +7803,41 @@ bdb_public_get_db_suffix(void)
 int
 bdb_public_dblayer_compact(Slapi_Backend *be, PRBool just_changelog)
 {
-    struct ldbminfo *li = NULL;
-    int rc = -1;
+    struct ldbminfo *li = (struct ldbminfo *)be->be_database->plg_private;
+    PRBool started;
+    int rc = bdb_do_compact(li, just_changelog, &started);
 
-    li = (struct ldbminfo *)be->be_database->plg_private;
-    bdb_force_checkpoint(li);
-    rc = bdb_do_compact(li, just_changelog);
-    bdb_force_checkpoint(li);
-
-    /* Update the compact interval after a compaction */
-    bdb_write_compact_start_time(slapi_current_utc_time(), li);
+    if (started) {
+        bdb_write_compact_start_time(li);
+    }
 
     return rc;
 }
 
 int
-bdb_do_compact(struct ldbminfo *li, PRBool just_changelog)
+bdb_do_compact(struct ldbminfo *li, PRBool just_changelog, PRBool *started)
+{
+    PR_Lock(li->li_config_mutex);
+    bdb_db_env *env = bdb_compact_acquire_env_locked(li);
+    PR_Unlock(li->li_config_mutex);
+    *started = env != NULL;
+    if (!env) {
+        slapi_log_err(SLAPI_LOG_WARNING, "bdb_do_compact",
+                      "Database environment unavailable for compaction\n");
+        return EBUSY;
+    }
+    int rc = bdb_compact_sweep(li, just_changelog);
+    bdb_compact_release_env(env);
+    return rc;
+}
+
+static int
+bdb_compact_sweep(struct ldbminfo *li, PRBool just_changelog)
 {
     Object *inst_obj;
+    PRBool checkpointed = PR_FALSE;
     ldbm_instance *inst;
-    DB *db = NULL;
+    int first_skipped = 0;
     int rc = 0;
 
     slapi_log_err(SLAPI_LOG_NOTICE, "bdb_do_compact",
@@ -7674,39 +7847,50 @@ bdb_do_compact(struct ldbminfo *li, PRBool just_changelog)
         inst_obj = objset_next_obj(li->li_instance_set, inst_obj))
     {
         inst = (ldbm_instance *)object_get_data(inst_obj);
-        if (!just_changelog) {
-            rc = dblayer_get_id2entry(inst->inst_be, (dbi_db_t **)&db);
-            if (!db || rc) {
-                continue;
+        if (g_get_shutdown()) {
+            rc = ECANCELED;
+            break;
+        }
+        if (bdb_compact_reserve_instance(inst)) {
+            slapi_log_err(SLAPI_LOG_WARNING, "bdb_do_compact",
+                          "Skipping busy backend %s\n", inst->inst_name);
+            if (!first_skipped) {
+                first_skipped = EBUSY;
             }
-            slapi_log_err(SLAPI_LOG_NOTICE, "bdb_do_compact",
-                    "Compacting DB: %s\n", inst->inst_name);
-            rc = bdb_db_compact_one_db(db, inst);
-            if (rc) {
-                slapi_log_err(SLAPI_LOG_ERR, "bdb_do_compact",
-                        "failed to compact id2entry for %s; db error - %d %s\n",
-                        inst->inst_name, rc, db_strerror(rc));
-                break;
-            }
+            continue;
         }
 
-        /* Compact changelog db */
-        slapi_log_err(SLAPI_LOG_NOTICE, "bdb_do_compact",
-                "Compacting Replication Changelog: %s\n", inst->inst_name);
-        dblayer_get_changelog(inst->inst_be, (dbi_db_t **)&db, 0);
-        if (db) {
-            rc = bdb_db_compact_one_db(db, inst);
-            if (rc) {
-                slapi_log_err(SLAPI_LOG_ERR, "bdb_do_compact",
-                        "failed to compact changelog for %s; db error - %d %s\n",
-                        inst->inst_name, rc, db_strerror(rc));
-                break;
-            }
+        if (!checkpointed) {
+            rc = bdb_force_checkpoint(li);
+            checkpointed = (rc == 0);
+        }
+        if (!rc && !just_changelog) {
+            rc = bdb_db_compact_one_db(inst, PR_FALSE, &first_skipped);
+        }
+        if (!rc) {
+            rc = bdb_db_compact_one_db(inst, PR_TRUE, &first_skipped);
+        }
+        bdb_compact_release_instance(inst);
+        if (rc) {
+            break;
         }
     }
 
-    slapi_log_err(SLAPI_LOG_NOTICE, "bdb_do_compact", "Compacting databases finished.\n");
-
+    if (inst_obj) {
+        object_release(inst_obj);
+    }
+    if (checkpointed && !rc) {
+        rc = bdb_force_checkpoint(li);
+    }
+    if (!rc) {
+        rc = first_skipped;
+    }
+    if (rc) {
+        slapi_log_err(SLAPI_LOG_ERR, "bdb_do_compact", "Database compaction failed: %d %s\n",
+                      rc, db_strerror(rc));
+    } else {
+        slapi_log_err(SLAPI_LOG_NOTICE, "bdb_do_compact", "Compacting databases finished.\n");
+    }
     return rc;
 }
 
