@@ -115,6 +115,14 @@ and dirty-flag cleanup together before changing completion ordering; its
 `db-mdb/mdb_import.c (dbmdb_import_all_done)` is not a template for the BDB
 completion boundary.
 
+## MDB maintenance
+
+The MDB compact task drains in-flight operations using the configuration and suffix backend locks, then reserves the instances with the same busy flags as restore. It checkpoints every configured replica's live RUV before closing or copying the database. If any checkpoint fails, it releases the reservation with the original database and changelog still open (`backend_manager.c (slapi_mdb_compaction_begin)`, `back-ldbm/archive.c (ldbm_reserve_instances)`, `db-mdb/mdb_compact.c (checkpoint_replicas)`).
+
+When compaction rejects a native replication write at backend selection, the server closes the supplier connection so pipelined updates resume from the last applied CSN (`mapping_tree.c (slapi_mapping_tree_select)`). WinSync takes shared maintenance access before reading an incoming DirSync batch and holds it through the cookie save. A total refresh that imports from AD reserves access before resetting the cookie (`windows_inc_protocol.c (windows_inc_run)`, `windows_tot_protocol.c (windows_tot_run)`). Replication can still delete the refresh marker from an agreement during compaction so a server restart does not repeat the request (`repl5_agmt.c (agmt_replica_init_done)`, `dse.c (dse_call_callback)`).
+
+A partial restore reservation leaves each suffix in its previous access mode and applies any read-only setting accepted while that suffix was busy. Rollback holds the reservation but drops the instance mutex while waiting for active operations to drain (`back-ldbm/archive.c (instance_clear_busy)`).
+
 ## Landmines
 
 - `dbimpl.c (dblayer_op2str)` is off by one: the `dbi_op_t` enum (`dbimpl.h`) contains `DBI_OP_MOVE_TO_FIRST` but the string array skips it, so every op from `DBI_OP_MOVE_TO_FIRST` onward prints the NEXT member's name and `DBI_OP_CLOSE` prints "INVALID DBI_OP". Do not trust logs built from it, and do not "fix" it without a maintainer ruling — log consumers may depend on the shifted strings.

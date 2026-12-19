@@ -752,6 +752,10 @@ ldif_dump_is_running()
     return is_ldif_dump;
 }
 
+/* The replication plugin is critical. Server shutdown drains compact tasks
+ * before closing plugins and releasing their replicas. */
+static void *checkpoint_api[] = {NULL, (void *)replica_checkpoint_ruv};
+
 int
 multisupplier_start(Slapi_PBlock *pb)
 {
@@ -821,6 +825,10 @@ multisupplier_start(Slapi_PBlock *pb)
             if (rc != 0)
                 goto out;
         }
+        rc = slapi_apib_register(MDB_COMPACT_REPL_API_GUID, checkpoint_api);
+        if (rc != 0) {
+            goto out;
+        }
         /* register to be notified when backend state changes */
         slapi_register_backend_state_change((void *)multisupplier_be_state_change,
                                             multisupplier_be_state_change);
@@ -838,6 +846,7 @@ multisupplier_stop(Slapi_PBlock *pb __attribute__((unused)))
     int rc = 0; /* OK */
 
     if (!multisupplier_stopped_flag) {
+        slapi_apib_unregister(MDB_COMPACT_REPL_API_GUID);
         /* if we are cleaning a ruv, stop */
         stop_ruv_cleaning();
         /* unregister backend state change notification */

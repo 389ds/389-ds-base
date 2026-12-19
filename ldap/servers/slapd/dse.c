@@ -3058,6 +3058,28 @@ dse_call_callback(struct dse *pdse, Slapi_PBlock *pb, int operation, int flags, 
      * "important" fields before calls and restoring them afterwards */
     int rc = SLAPI_DSE_CALLBACK_OK;
 
+    if (flags == DSE_FLAG_PREOP &&
+        (operation == SLAPI_OPERATION_ADD || operation == SLAPI_OPERATION_MODIFY ||
+         operation == SLAPI_OPERATION_DELETE) && slapi_mdb_compaction_busy()) {
+        /* Use the effective entry DN after dse_modify resolves plugin aliases. */
+        const char *dn = slapi_entry_get_ndn(entryBefore);
+        Slapi_Operation *op = NULL;
+        slapi_pblock_get(pb, SLAPI_OPERATION, &op);
+        /* The agreement worker must clear its refresh request even when
+         * compaction stops it. A stale request starts a full refresh on restart. */
+        bool refresh_done = operation == SLAPI_OPERATION_MODIFY && op &&
+                            operation_is_flag_set(op, OP_FLAG_INTERNAL) &&
+                            operation_is_flag_set(op, OP_FLAG_REPL_REFRESH_DONE);
+        if (slapi_dn_issuffix(dn, "cn=ldbm database,cn=plugins,cn=config") ||
+            slapi_dn_issuffix(dn, "cn=chaining database,cn=plugins,cn=config") ||
+            (slapi_dn_issuffix(dn, slapi_get_mapping_tree_config_root()) && !refresh_done) ||
+            slapi_dn_issuffix(dn, "cn=multisupplier replication plugin,cn=plugins,cn=config")) {
+            *returncode = LDAP_BUSY;
+            PL_strncpyz(returntext, "Database configuration is busy with compact-db", SLAPI_DSE_RETURNTEXT_SIZE);
+            return SLAPI_DSE_CALLBACK_ERROR;
+        }
+    }
+
     if (pdse->dse_callback != NULL) {
         struct dse_callback *p = pdse->dse_callback;
         struct dse_callback *next = NULL;

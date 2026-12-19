@@ -765,6 +765,7 @@ int64_t replica_get_keepalive_update_interval(Replica *r);
 void replica_update_ruv_consumer(Replica *r, RUV *supplier_ruv);
 Slapi_Entry *get_in_memory_ruv(Slapi_DN *suffix_sdn);
 int replica_write_ruv(Replica *r);
+int replica_checkpoint_ruv(const char *root);
 char *replica_get_dn(Replica *r);
 void replica_check_for_tasks(time_t when, void *arg);
 void replica_update_state(time_t when, void *arg);
