@@ -177,81 +177,200 @@ def test_dos_partial_message(topology_st):
 
 
 def test_pipelined_partial_request_has_one_reader(topology_st):
-    """A queued worker must not start reading a PDU already owned by another worker.
+    """A fragmented PDU must be resumed by one reader, and must not hold that reader.
+
+    The reader that sees the first fragment returns instead of waiting for the
+    body, so the remaining bytes may be picked up by any worker - but only one
+    at a time, and the request must still be answered exactly once.
 
     :id: 357d2ba4-ae82-4da4-9b8b-f97de9653c26
     :setup: Standalone instance with two worker threads and connection logging
     :steps:
-        1. Park one worker on an incomplete request on a separate connection.
-        2. Send a complete Search request and the first five bytes of a second Search on one connection.
-        3. Receive the first Search result and release the parked worker while the second request is incomplete.
-        4. Finish the second Search request and receive its result.
+        1. Send a complete Search request and the first five bytes of a second
+           Search on one connection.
+        2. Receive the first Search result while the second request is incomplete.
+        3. Check that the server queued the buffered second request.
+        4. Check that a Bind on a new connection is answered while the second
+           request is still incomplete.
+        5. Send the rest of the second Search and receive its result, then reuse
+           the connection for a third Search.
     :expectedresults:
-        1. The parked worker waits for the remaining bytes.
-        2. The server queues the buffered second request.
-        3. The queued worker does not try to read the incomplete PDU concurrently.
-        4. The second Search succeeds without disconnecting the connection.
+        1. Connection established.
+        2. The first Search succeeds within a fraction of ioblocktimeout.
+        3. The second request is queued from buffered data.
+        4. The incomplete request holds no worker thread.
+        5. The second Search is resumed, answered exactly once, and leaves the
+           connection usable.
     """
     inst = topology_st.standalone
     original_threads = inst.config.get_attr_val_utf8("nsslapd-threadnumber")
     original_loglevel = inst.config.get_attr_val_utf8("nsslapd-errorlog-level")
     original_ioblocktimeout = inst.config.get_attr_val_utf8("nsslapd-ioblocktimeout")
+    test_ioblocktimeout_ms = 5000
     target = None
-    parked = None
     try:
         inst.config.replace("nsslapd-threadnumber", "2")
-        inst.config.replace("nsslapd-ioblocktimeout", "30000")
+        inst.config.replace("nsslapd-ioblocktimeout", str(test_ioblocktimeout_ms))
         inst.config.loglevel([ErrorLog.CONNECT, ErrorLog.DEFAULT])
         inst.restart()
 
         target = socket.create_connection((inst.host, inst.port), timeout=5)
-        target.settimeout(5)
+        target.settimeout((test_ioblocktimeout_ms / 1000.0) + 5)
         # Complete an initial Bind before sending the pipelined Search requests.
         target.sendall(bytes.fromhex("30 0c 02 01 01 60 07 02 01 03 04 00 80 00"))
         assert _recv_ldap_message(target)[:2] == (1, 0x61)
-
-        parked = socket.create_connection((inst.host, inst.port), timeout=5)
-        parked.settimeout(5)
-        # This valid LDAPMessage prefix keeps one worker waiting for its body.
-        parked_offset = os.path.getsize(inst.errlog)
-        parked.sendall(bytes.fromhex("30 0c 02 01 01"))
-        parked_read = _wait_for_error_log(
-            inst, parked_offset, r"connection \d+ read 5 bytes", 5)
-        assert parked_read is not None, "the parked worker did not read its partial request"
-        time.sleep(0.25)
 
         search = (bytes.fromhex("30 25 02 01 02 63 20 04 00 0a 01 00 0a 01 00 "
                                 "02 01 00 02 01 00 01 01 00 87 0b") +
                   b"objectClass" + bytes.fromhex("30 00"))
         search2 = search[:4] + b"\x03" + search[5:]
         log_offset = os.path.getsize(inst.errlog)
+        start = time.monotonic()
         target.sendall(search + search2[:5])
+        _recv_search_done(target, 2)
+        first_elapsed = time.monotonic() - start
+        assert first_elapsed < (test_ioblocktimeout_ms / 1000.0) / 2, (
+            "the first Search took {:.2f}s while the second one was fragmented"
+            .format(first_elapsed))
 
         queued = _wait_for_error_log(inst, log_offset,
                                      r"conn (\d+) queued because more_data", 5)
         assert queued is not None, "the second Search was not queued from buffered data"
         conn_id = queued.group(1)
-        _recv_search_done(target, 2)
-        # Allow the first worker to enter the poll for the second Search body.
-        time.sleep(0.25)
 
-        parked.close()
-        parked = None
-        duplicate_read = _wait_for_error_log(
-            inst, log_offset,
-            r"conn {} read not ready due to 4\b".format(conn_id), 2)
+        # The fragment must cost no worker: another connection must be served
+        # while the second Search is still incomplete.
+        probe = socket.create_connection((inst.host, inst.port), timeout=5)
+        probe.settimeout((test_ioblocktimeout_ms / 1000.0) + 5)
+        try:
+            start = time.monotonic()
+            probe.sendall(bytes.fromhex("30 0c 02 01 01 60 07 02 01 03 04 00 80 00"))
+            assert _recv_ldap_message(probe)[:2] == (1, 0x61)
+            probe_elapsed = time.monotonic() - start
+        finally:
+            probe.close()
+        assert probe_elapsed < (test_ioblocktimeout_ms / 1000.0) / 2, (
+            "the fragmented request still holds a worker: a Bind took {:.2f}s"
+            .format(probe_elapsed))
 
+        # Completing the fragment must be answered once, and must not be taken
+        # for an ioblocktimeout that drops the connection.
+        resume_offset = os.path.getsize(inst.errlog)
         target.sendall(search2[5:])
         _recv_search_done(target, 3)
-        assert duplicate_read is None, (
-            "a second worker read the connection while the first was assembling "
-            "the fragmented Search request: {}".format(duplicate_read.group(0)))
+        target.settimeout(0.5)
+        try:
+            extra = target.recv(1)
+        except socket.timeout:
+            extra = None
+        finally:
+            target.settimeout((test_ioblocktimeout_ms / 1000.0) + 5)
+        assert extra is None, (
+            "the resumed request was answered more than once or closed the "
+            "connection: {!r}".format(extra))
+
+        expired = _wait_for_error_log(
+            inst, resume_offset,
+            r"ioblocktimeout expired on connection {}".format(conn_id), 0.5)
+        assert expired is None, (
+            "the fragmented request was dropped instead of resumed: {}".format(
+                expired.group(0)))
+
+        target.sendall(search[:4] + b"\x04" + search[5:])
+        _recv_search_done(target, 4)
     finally:
-        if parked is not None:
-            parked.close()
         if target is not None:
             target.close()
-        inst.config.replace("nsslapd-threadnumber", original_threads)
         inst.config.replace("nsslapd-errorlog-level", original_loglevel)
         inst.config.replace("nsslapd-ioblocktimeout", original_ioblocktimeout)
+        inst.config.replace("nsslapd-threadnumber", original_threads)
         inst.restart()
+
+    inst.open()
+    assert "dn: cn=directory manager" == inst.whoami_s()
+
+
+def test_partial_messages_do_not_hold_workers(topology_st):
+    """An incomplete PDU must not keep a worker waiting for its body.
+
+    :id: 2f4b0c6e-9a1d-4c7e-8b3f-6d5a1c9e7b20
+    :setup: Standalone instance, two worker threads, short pinned ioblocktimeout
+    :steps:
+        1. Pin nsslapd-threadnumber to 2 and nsslapd-ioblocktimeout to 5000, and
+           restart the server.
+        2. Open two connections and send only the first five bytes of an
+           LDAPMessage on each.
+        3. Wait for the server to read the partial PDU on both connections.
+        4. Open a new connection and time an anonymous Bind against it.
+        5. Wait past ioblocktimeout and check that the two parked connections
+           were disconnected.
+    :expectedresults:
+        1. Server restarted with the pinned limits.
+        2. Both connections accepted.
+        3. Both partial PDUs were read and buffered by the server.
+        4. The Bind response arrives well within ioblocktimeout, so the parked
+           PDUs hold no worker.
+        5. The server disconnects the parked connections at ioblocktimeout.
+    """
+    inst = topology_st.standalone
+    original_threads = inst.config.get_attr_val_utf8("nsslapd-threadnumber")
+    original_loglevel = inst.config.get_attr_val_utf8("nsslapd-errorlog-level")
+    original_ioblocktimeout = inst.config.get_attr_val_utf8("nsslapd-ioblocktimeout")
+    worker_count = 2
+    test_ioblocktimeout_ms = 5000
+    parked = []
+    probe = None
+    try:
+        inst.config.replace("nsslapd-threadnumber", str(worker_count))
+        inst.config.replace("nsslapd-ioblocktimeout", str(test_ioblocktimeout_ms))
+        inst.config.loglevel([ErrorLog.CONNECT, ErrorLog.DEFAULT])
+        inst.restart()
+
+        log_offset = os.path.getsize(inst.errlog)
+        # Valid LDAPMessage prefix (30 0c 02 01 02), body never sent.
+        partial_req = bytes.fromhex("30 0c 02 01 02")
+        for _ in range(worker_count):
+            sock = socket.create_connection((inst.host, inst.port), timeout=5)
+            sock.settimeout(5)
+            sock.sendall(partial_req)
+            parked.append(sock)
+
+        first_read = _wait_for_error_log(inst, log_offset,
+                                         r"connection \d+ read 5 bytes", 5)
+        assert first_read is not None, "the server did not read the first partial PDU"
+        second_read = _wait_for_error_log(inst, log_offset + first_read.end(),
+                                          r"connection \d+ read 5 bytes", 5)
+        assert second_read is not None, "the server did not read the second partial PDU"
+
+        probe = socket.create_connection((inst.host, inst.port), timeout=5)
+        probe.settimeout((test_ioblocktimeout_ms / 1000.0) + 5)
+        start = time.monotonic()
+        probe.sendall(bytes.fromhex("30 0c 02 01 01 60 07 02 01 03 04 00 80 00"))
+        msgid, tag, payload = _recv_ldap_message(probe)
+        elapsed = time.monotonic() - start
+        assert (msgid, tag) == (1, 0x61)
+        assert payload.startswith(b"\x0a\x01\x00")
+        assert elapsed < (test_ioblocktimeout_ms / 1000.0) / 2, (
+            "Bind took {:.2f}s while {} incomplete PDUs were parked: they still "
+            "hold worker threads".format(elapsed, worker_count))
+
+        # The parked connections must still be dropped at ioblocktimeout.
+        time.sleep((test_ioblocktimeout_ms / 1000.0) + 1)
+        for sock in parked:
+            sock.settimeout(5)
+            try:
+                assert sock.recv(1) == b"", "a parked connection was not disconnected"
+            except ConnectionResetError:
+                pass
+    finally:
+        for sock in parked:
+            sock.close()
+        if probe is not None:
+            probe.close()
+        inst.config.replace("nsslapd-errorlog-level", original_loglevel)
+        inst.config.replace("nsslapd-ioblocktimeout", original_ioblocktimeout)
+        inst.config.replace("nsslapd-threadnumber", original_threads)
+        inst.restart()
+
+    inst.open()
+    assert "dn: cn=directory manager" == inst.whoami_s()
