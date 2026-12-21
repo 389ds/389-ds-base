@@ -425,6 +425,10 @@ modify_config_dse(Slapi_PBlock *pb,
                 slapi_log_err(SLAPI_LOG_CONFIG, "modify_config_dse",
                               "Modification of attribute \"%s\" is not allowed, ignoring!\n",
                               config_attr);
+            } else if (apply_mods && strcasecmp(config_attr, CONFIG_ENABLE_OR_FILTER_LOOKUP) == 0) {
+                /* The first pass validates this option. Apply its final
+                 * value after the DSE accepts the entire request. */
+                continue;
             } else if (SLAPI_IS_MOD_ADD(mods[i]->mod_op)) {
                 if (apply_mods) { /* log warning once */
                     slapi_log_err(SLAPI_LOG_CONFIG, "modify_config_dse",
@@ -515,7 +519,7 @@ finish_and_return:
 int
 postop_modify_config_dse(Slapi_PBlock *pb,
                          Slapi_Entry *entryBefore __attribute__((unused)),
-                         Slapi_Entry *e __attribute__((unused)),
+                         Slapi_Entry *e,
                          int *returncode,
                          char *returntext,
                          void *arg __attribute__((unused)))
@@ -527,6 +531,27 @@ postop_modify_config_dse(Slapi_PBlock *pb,
 
     slapi_pblock_get(pb, SLAPI_MODIFY_MODS, &mods);
     returntext[0] = '\0';
+
+    for (i = 0; mods && mods[i]; i++) {
+        if (strcasecmp(mods[i]->mod_type, CONFIG_ENABLE_OR_FILTER_LOOKUP) == 0) {
+            const Slapi_Value **values = slapi_entry_attr_get_valuearray(e, CONFIG_ENABLE_OR_FILTER_LOOKUP);
+            struct berval **bvals = NULL;
+            struct berval value;
+            struct berval *present[] = {&value, NULL};
+
+            /* The accepted entry contains the result of all the mods.
+             * Pass NULL to config_set when the setting was removed. */
+            if (values != NULL && values[0] != NULL) {
+                value = *slapi_value_get_berval(values[0]);
+                bvals = present;
+            }
+            *returncode = config_set(CONFIG_ENABLE_OR_FILTER_LOOKUP, bvals, returntext, 1);
+            if (*returncode != LDAP_SUCCESS) {
+                return SLAPI_DSE_CALLBACK_ERROR;
+            }
+            break;
+        }
+    }
 
     for (i = 0; mods && mods[i]; i++) {
         if (mods[i]->mod_op & LDAP_MOD_REPLACE) {
