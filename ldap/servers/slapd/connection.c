@@ -227,7 +227,11 @@ connection_cleanup(Connection *conn)
     }
     /* conn->c_ops= NULL; */
     conn->c_gettingber = 0;
-    conn->c_currentber = NULL;
+    if (conn->c_currentber != NULL) {
+        ber_free(conn->c_currentber, 1);
+        conn->c_currentber = NULL;
+    }
+    conn->c_currentber_since = 0;
     conn->c_starttime = 0;
     conn->c_connid = 0;
     conn->c_opsinitiated = 0;
@@ -1258,6 +1262,61 @@ conn_buffered_data_avail_nolock(Connection *conn, int *conn_closed)
     }
 }
 
+/*
+ * nsslapd-ioblocktimeout in whole seconds, rounded up; 0 when disabled.
+ * The value is configured in milliseconds, but the deadline is queued on the
+ * relative event queue, which has one-second granularity, so a parked PDU is
+ * dropped up to one second after the configured timeout - the same order as
+ * the 100 ms poll loop this replaces, which overshot by one interval too.
+ */
+static int
+connection_partial_pdu_timeout_s(Connection *conn)
+{
+    if (conn->c_ioblocktimeout <= 0) {
+        return 0;
+    }
+    return (conn->c_ioblocktimeout + 999) / 1000;
+}
+
+/*
+ * Has the incomplete PDU parked on this connection waited longer than
+ * nsslapd-ioblocktimeout?  Caller must hold conn->c_mutex.
+ */
+static int
+connection_partial_pdu_expired(Connection *conn)
+{
+    int timeout_s = connection_partial_pdu_timeout_s(conn);
+
+    if (conn->c_currentber == NULL || timeout_s == 0 || conn->c_currentber_since == 0) {
+        return 0;
+    }
+    return (slapi_current_rel_time_t() - conn->c_currentber_since) >= timeout_s;
+}
+
+/*
+ * Deadline for a PDU parked by connection_read_operation().  No worker waits
+ * for the missing bytes any more, so the nsslapd-ioblocktimeout that used to
+ * be counted down in the read loop is enforced from the event queue instead.
+ * The connection outlives this event (connections are table slots, reused but
+ * never freed while the server runs), and the parked BER is identified by the
+ * deadline itself, so a completed or resumed PDU simply makes this a no-op.
+ */
+static void
+connection_partial_pdu_deadline(time_t when __attribute__((unused)), void *arg)
+{
+    Connection *conn = (Connection *)arg;
+
+    pthread_mutex_lock(&(conn->c_mutex));
+    if (conn->c_state != CONN_STATE_FREE && conn->c_currentber != NULL &&
+        connection_partial_pdu_expired(conn)) {
+        slapi_log_err(SLAPI_LOG_CONNS, "connection_partial_pdu_deadline",
+                      "ioblocktimeout expired on connection %" PRIu64 " with an incomplete PDU\n",
+                      conn->c_connid);
+        disconnect_server_nomutex(conn, conn->c_connid, -1, SLAPD_DISCONNECT_IO_TIMEOUT, 0);
+    }
+    pthread_mutex_unlock(&(conn->c_mutex));
+}
+
 /* Function to convert a PRNetAddr to a normalized IPv4 string and keep original address string. */
 static void
 normalize_IPv4(const PRNetAddr *addr, char *normalizedAddr, size_t normalizedAddrSize, char *originalAddr, size_t originalAddrSize)
@@ -1309,7 +1368,6 @@ connection_read_operation(Connection *conn, Operation *op, ber_tag_t *tag, int *
     ber_len_t len = 0;
     int ret = 0;
     int haproxy_rc = 0;
-    int32_t waits_done = 0;
     ber_int_t msgid;
     int new_operation = 1; /* Are we doing the first I/O read for a new operation ? */
     PRErrorCode err = 0;
@@ -1341,6 +1399,29 @@ connection_read_operation(Connection *conn, Operation *op, ber_tag_t *tag, int *
         goto done;
     }
 
+    /*
+     * An incomplete PDU parked by an earlier worker keeps its BER on the
+     * connection (see the would-block path below).  Resume it here, after
+     * checking that it has not outlived nsslapd-ioblocktimeout.
+     */
+    if (conn->c_currentber != NULL) {
+        if (connection_partial_pdu_expired(conn)) {
+            slapi_log_err(SLAPI_LOG_CONNS, "connection_read_operation",
+                          "ioblocktimeout expired on connection %" PRIu64 "\n", conn->c_connid);
+            disconnect_server_nomutex(conn, conn->c_connid, -1, SLAPD_DISCONNECT_IO_TIMEOUT, 0);
+            ret = CONN_DONE;
+            goto done;
+        }
+        BerElement *resumed_ber = conn->c_currentber;
+
+        conn->c_currentber = NULL;
+        if (op->o_ber != NULL && op->o_ber != resumed_ber) {
+            ber_free(op->o_ber, 1);
+        }
+        op->o_ber = resumed_ber;
+        new_operation = 0;
+    }
+
     *tag = LBER_DEFAULT;
     /* First check to see if we have buffered data from "before" */
     if ((buffer_data_avail = conn_buffered_data_avail_nolock(conn, &conn_closed))) {
@@ -1356,7 +1437,6 @@ connection_read_operation(Connection *conn, Operation *op, ber_tag_t *tag, int *
 
     /* If we still haven't seen a complete PDU, read from the network */
     while (*tag == LBER_DEFAULT) {
-        int32_t ioblocktimeout_waits = conn->c_ioblocktimeout / CONN_TURBO_TIMEOUT_INTERVAL;
         /* We should never get here with data remaining in the buffer */
         PR_ASSERT(!new_operation || !conn_buffered_data_avail_nolock(conn, &conn_closed));
         /* We make a non-blocking read call */
@@ -1489,127 +1569,45 @@ connection_read_operation(Connection *conn, Operation *op, ber_tag_t *tag, int *
             syserr = PR_GetOSError();
             if (SLAPD_PR_WOULD_BLOCK_ERROR(err) ||
                 SLAPD_SYSTEM_WOULD_BLOCK_ERROR(syserr)) {
-
                 /*
-                 * We blocked, is this the first read in a PDU? We don't want to
-                 * wait here on a new operation, but we do if there is actually data coming
-                 * in and getting queued up.
-                 */
-                if (new_operation && !conn_buffered_data_avail_nolock(conn, &conn_closed)) {
-                    /* If so, we return */
-                    ret = CONN_TIMEDOUT;
-                    goto done;
-                }
-
-                struct PRPollDesc pr_pd;
-                PRIntervalTime timeout = PR_MillisecondsToInterval(CONN_TURBO_TIMEOUT_INTERVAL);
-                pr_pd.fd = (PRFileDesc *)conn->c_prfd;
-                pr_pd.in_flags = PR_POLL_READ;
-                pr_pd.out_flags = 0;
-                /*
-                 * To avoid deadlocks and allow other worker threads to flush
-                 * results for this connection, we must yield c_mutex while
-                 * waiting for I/O.
+                 * The socket has no more data.  Never wait for the rest of
+                 * the PDU here: a worker parked on a slow or malicious
+                 * client is a worker the pool loses until ioblocktimeout,
+                 * and one such connection per worker is enough to starve
+                 * the pool.  Park the partial BER on the connection and
+                 * hand the connection back to the poll listener instead;
+                 * the next read event resumes the PDU with whichever
+                 * worker picks the connection up.
                  *
-                 * Lock Hierarchy: c_mutex -> c_pdumutex
-                 *
-                 * We acquire c_pdumutex while holding c_mutex to ensure no other
-                 * thread begins a read/write operation during the transition.
-                 * We then release c_mutex to allow other threads to access
-                 * connection metadata (e.g., for logging or result flushing).
+                 * A PDU that never completes is disconnected at
+                 * nsslapd-ioblocktimeout by connection_partial_pdu_deadline().
                  */
-                PR_Lock(conn->c_pdumutex);
-                pthread_mutex_unlock(&(conn->c_mutex));
+                if (!new_operation && conn->c_currentber == NULL && op->o_ber != NULL) {
+                    BerElement *fresh_ber = ber_alloc_t(0);
 
-                /* Admit a pending result writer before polling again. */
-                if (slapi_atomic_load_32(&conn->c_pdu_writers_waiting, __ATOMIC_ACQUIRE) > 0) {
-                    conn->c_pdu_handoff_pending = PR_TRUE;
-                    while (conn->c_pdu_handoff_pending) {
-                        if (PR_WaitCondVar(conn->c_pdu_writer_cv, PR_INTERVAL_NO_TIMEOUT) != PR_SUCCESS) {
-                            err = PR_GetError();
-                            syserr = PR_GetOSError();
-                            conn->c_pdu_handoff_pending = PR_FALSE;
-                            PR_Unlock(conn->c_pdumutex);
-                            pthread_mutex_lock(&(conn->c_mutex));
-                            slapi_log_err(SLAPI_LOG_ERR, "connection_read_operation",
-                                          "PDU writer wait for connection %" PRIu64 " failed: %d (%s)\n",
-                                          conn->c_connid, err, slapd_pr_strerror(err));
-                            disconnect_server_nomutex(conn, conn->c_connid, -1, err, syserr);
-                            ret = CONN_DONE;
-                            goto done;
+                    if (fresh_ber == NULL) {
+                        slapi_log_err(SLAPI_LOG_ERR, "connection_read_operation",
+                                      "unable to allocate a BER for connection %" PRIu64 "\n",
+                                      conn->c_connid);
+                        disconnect_server_nomutex(conn, conn->c_connid, -1, SLAPD_DISCONNECT_ABORT, 0);
+                        ret = CONN_DONE;
+                        goto done;
+                    }
+                    conn->c_currentber = op->o_ber;
+                    /* Leave the operation a usable BER for its next read. */
+                    op->o_ber = fresh_ber;
+                    if (conn->c_currentber_since == 0) {
+                        int timeout_s = connection_partial_pdu_timeout_s(conn);
+
+                        conn->c_currentber_since = slapi_current_rel_time_t();
+                        if (timeout_s > 0) {
+                            slapi_eq_once_rel(connection_partial_pdu_deadline, conn,
+                                              conn->c_currentber_since + timeout_s);
                         }
                     }
-                    /* Recheck the connection after the writer has run. */
-                    PR_Unlock(conn->c_pdumutex);
-                    pthread_mutex_lock(&(conn->c_mutex));
-                    if ((conn->c_sd == SLAPD_INVALID_SOCKET) ||
-                        (conn->c_flags & CONN_FLAG_CLOSING)) {
-                        ret = CONN_DONE;
-                        goto done;
-                    }
-                    pr_pd.fd = (PRFileDesc *)conn->c_prfd;
-                    PR_Lock(conn->c_pdumutex);
-                    pthread_mutex_unlock(&(conn->c_mutex));
                 }
-
-                ret = PR_Poll(&pr_pd, 1, timeout);
-
-                /*
-                 * DEADLOCK AVOIDANCE: We MUST release c_pdumutex BEFORE
-                 * re-acquiring c_mutex.
-                 *
-                 * If we held c_pdumutex while waiting for c_mutex, we could
-                 * deadlock with a thread that holds c_mutex and is waiting
-                 * for c_pdumutex (e.g., in flush_ber() called from a SASL bind).
-                 */
-                PR_Unlock(conn->c_pdumutex);
-                pthread_mutex_lock(&(conn->c_mutex));
-
-                /* check if the connection was closed while we were waiting */
-                if ((conn->c_sd == SLAPD_INVALID_SOCKET) ||
-                    (conn->c_flags & CONN_FLAG_CLOSING)) {
-                    ret = CONN_DONE;
-                    goto done;
-                }
-                waits_done++;
-                /* Did we time out ? */
-                if (0 == ret) {
-                    /* We timed out, should the server shutdown ? */
-                    if (op_shutdown) {
-                        ret = CONN_SHUTDOWN;
-                        goto done;
-                    }
-                    /* Loop, unless we exceeded the ioblock timeout */
-                    if (waits_done > ioblocktimeout_waits) {
-                        slapi_log_err(SLAPI_LOG_CONNS, "connection_read_operation",
-                                      "ioblocktimeout expired on connection %" PRIu64 "\n", conn->c_connid);
-                        disconnect_server_nomutex(conn, conn->c_connid, -1,
-                                                  SLAPD_DISCONNECT_IO_TIMEOUT, 0);
-                        ret = CONN_DONE;
-                        goto done;
-                    } else {
-
-                        /* The turbo mode may cause threads starvation.
-                              Do a yield here to reduce the starving.
-                        */
-                        PR_Sleep(PR_INTERVAL_NO_WAIT);
-
-                        continue;
-                    }
-                }
-                if (-1 == ret) {
-                    /* PR_Poll call failed */
-                    err = PR_GetError();
-                    syserr = PR_GetOSError();
-                    slapi_log_err(SLAPI_LOG_ERR, "connection_read_operation",
-                                  "PR_Poll for connection %" PRIu64 " returns %d (%s)\n", conn->c_connid, err, slapd_pr_strerror(err));
-                    /* If this happens we should close the connection */
-                    disconnect_server_nomutex(conn, conn->c_connid, -1, err, syserr);
-                    ret = CONN_DONE;
-                    goto done;
-                }
-                slapi_log_err(SLAPI_LOG_CONNS,
-                              "connection_read_operation", "connection %" PRIu64 " waited %d times for read to be ready\n", conn->c_connid, waits_done);
+                ret = CONN_TIMEDOUT;
+                goto done;
             } else {
                 /* Some other error, typically meaning bad stuff */
                 syserr = PR_GetOSError();
@@ -1638,9 +1636,10 @@ connection_read_operation(Connection *conn, Operation *op, ber_tag_t *tag, int *
 
             new_operation = 0;
             ret = CONN_FOUND_WORK_TO_DO;
-            waits_done = 0; /* got some data: reset counter */
         }
     }
+    /* The PDU is complete: its ioblocktimeout deadline no longer applies. */
+    conn->c_currentber_since = 0;
     /* If there is remaining buffered data, set the flag to tell the caller. */
     if (conn_buffered_data_avail_nolock(conn, &conn_closed)) {
         *remaining_data = 1;
