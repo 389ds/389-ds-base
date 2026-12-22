@@ -1496,10 +1496,23 @@ bdb_db2index(Slapi_PBlock *pb)
                 }
                 slapi_ch_free_string(&basename);
 
-                db2index_add_indexed_attr(be, attrs[i]);
+                if (strchr(attrs[i] + 1, ':') != NULL) {
+                    if (db2index_add_indexed_attr(be, attrs[i]) != 0) {
+                        slapi_task_log_notice(task,
+                                              "%s: Skipping reindex of %s: no requested "
+                                              "index types are configured for the attribute",
+                                              inst->inst_name, attrs[i] + 1);
+                        slapi_log_err(SLAPI_LOG_WARNING, "bdb_db2index",
+                                      "%s: Skipping reindex of %s: no requested index types "
+                                      "are configured for the attribute\n",
+                                      inst->inst_name, attrs[i] + 1);
+                        break;
+                    }
+                }
                 ainfo_get(be, attrs[i] + 1, &ai);
                 /* the ai was added above, if it didn't already exist */
                 PR_ASSERT(ai != NULL);
+                attrinfo_begin_reindex(ai, ai->ai_indexmask & INDEX_ANY);
                 if (strcasecmp(attrs[i] + 1, LDBM_ANCESTORID_STR) == 0) {
                     slapi_task_log_notice(task, "%s: Indexing: %s",
                         inst->inst_name, LDBM_ANCESTORID_STR);
@@ -2134,7 +2147,7 @@ bdb_db2index(Slapi_PBlock *pb)
 
         ainfo_get(be, indexAttrs[i], &ai);
         PR_ASSERT(ai != NULL);
-        ai->ai_indexmask &= ~INDEX_OFFLINE;
+        attrinfo_clear_reindex_pending(ai);
     }
     for (vlvidx = 0; vlvidx < numvlv; vlvidx++) {
         vlvIndex_go_online(pvlv[vlvidx], be);

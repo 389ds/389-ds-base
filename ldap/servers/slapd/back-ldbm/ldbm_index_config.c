@@ -326,6 +326,14 @@ ldbm_instance_index_config_modify_callback(Slapi_PBlock *pb __attribute__((unuse
         return SLAPI_DSE_CALLBACK_ERROR;
     }
 
+    ainfo_get(inst->inst_be, attrValue->bv_val, &ainfo);
+    if (ainfo != NULL && ainfo->ai_index_pending) {
+        slapi_log_err(SLAPI_LOG_NOTICE, "ldbm_instance_index_config_modify_callback",
+                      "%s: Attribute %s has index types (mask 0x%x) that are not "
+                      "available until an index rebuild task has been run\n",
+                      inst->inst_name, ainfo->ai_type, ainfo->ai_index_pending);
+    }
+
     return SLAPI_DSE_CALLBACK_OK;
 }
 

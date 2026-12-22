@@ -222,7 +222,7 @@ def check_dbi(dbsh, attr_name, expected = True, lowercase=False):
 
 
 class PersonPosix(DSLdapObject):
-    def __init__(self, instance, dn=None): 
+    def __init__(self, instance, dn=None):
         super(PersonPosix, self).__init__(instance, dn)
         self._rdn_attribute = 'cn'
         self._must_attributes = [ 'uid', 'cn', 'sn', 'uidNumber', 'gidNumber', 'homeDirectory' ]
@@ -245,7 +245,7 @@ class PersonPosixs(DSLdapObjects):
 
 
 class PersonOrg(DSLdapObject):
-    def __init__(self, instance, dn=None): 
+    def __init__(self, instance, dn=None):
         super(PersonOrg, self).__init__(instance, dn)
         self._rdn_attribute = 'cn'
         self._must_attributes = [ 'cn', 'sn' ]
@@ -619,7 +619,7 @@ def count_keys(inst, bename, attr, prefix=''):
 
 
 def test_reindex_task_with_type(topo, set_description_index):
-    """Check that reindex task works as expected when index type is specified.
+    """Partial reindex honors configured index types listed on the task.
 
     :id: 0c7f2fda-69f6-11ef-9eb8-083a88554478
     :setup: Standalone instance
@@ -642,10 +642,11 @@ def test_reindex_task_with_type(topo, set_description_index):
         4. Success
         5. Should have: more equality keys than in step 2
                         one presence key
-                        some substrings keys
+                        no substring keys (configured sub omitted from task)
         6. Success
         7. Success
-        8. Should have same counts than in step 5
+        8. Should have same counts than in step 5 except substring should now
+           have keys
     """
     (indexes, attr) = set_description_index
     inst = topo.standalone
@@ -676,7 +677,7 @@ def test_reindex_task_with_type(topo, set_description_index):
     keys2s = count_keys(inst, DEFAULT_BENAME, attr, prefix='*')
     assert keys2e > keys1
     assert keys2p > 0
-    assert keys2s > 0
+    assert keys2s == 0
 
     # Reindex attr without types
     log.info(f'Reindex {attr} without types')
@@ -694,7 +695,81 @@ def test_reindex_task_with_type(topo, set_description_index):
     keys3s = count_keys(inst, DEFAULT_BENAME, attr, prefix='*')
     assert keys3e == keys2e
     assert keys3p == keys2p
-    assert keys3s == keys2s
+    assert keys3s > 0
+
+
+def test_reindex_task_only_configured_types_allowed(topo, set_description_index):
+    """Reindex task index types must be configured; extra types are ignored.
+
+    :id: e10939cb-2766-4bd9-bb76-761d73dbac3a
+    :setup: Standalone instance with description:eq,pres,sub index (not reindexed)
+    :steps:
+        1. Set description on the suffix entry
+        2. Reindex description:eq,pres,approx and wait for completion
+        3. Check task status, logs, and index key counts
+        4. Reindex description:approx only and wait for completion
+        5. Check that the attribute is skipped and index keys are unchanged
+    :expectedresults:
+        1. Success
+        2. Task succeeds; approx is not configured and is ignored; eq and pres
+           keys are rebuilt; substring keys are not rebuilt
+        3. Success
+        4. Task succeeds
+        5. Log reports skip or no configured types; eq/pres key counts unchanged
+    """
+    (_, attr) = set_description_index
+    inst = topo.standalone
+    if not inst.is_dbi_supported():
+        pytest.skip('This test requires that dbscan supports -A option')
+
+    Domain(inst, DEFAULT_SUFFIX).replace(attr, 'reindex_type_filter_test')
+    keys0e = count_keys(inst, DEFAULT_BENAME, attr, prefix='=')
+
+    tasks = Tasks(inst)
+    inst.deleteErrorLogs(restart=True)
+
+    log.info('Reindex %s with configured eq,pres plus unconfigured approx', attr)
+    tasks.reindex(
+        suffix=DEFAULT_SUFFIX,
+        attrname=f'{attr}:eq,pres,approx',
+        args={TASK_WAIT: True}
+    )
+    reindex_task = Task(inst, tasks.dn)
+    assert reindex_task.status()
+    assert reindex_task.get_exit_code() == 0
+
+    errlog = DirsrvErrorLog(inst)
+    assert errlog.match('.*Index type "approx" is not configured'), \
+        'unconfigured index type approx should be rejected in error log'
+
+    keys1e = count_keys(inst, DEFAULT_BENAME, attr, prefix='=')
+    keys1p = count_keys(inst, DEFAULT_BENAME, attr, prefix='+')
+    keys1s = count_keys(inst, DEFAULT_BENAME, attr, prefix='*')
+    assert keys1e >= keys0e
+    assert keys1p > 0
+    assert keys1s == 0
+
+    inst.deleteErrorLogs(restart=True)
+
+    log.info('Reindex %s with only unconfigured approx type', attr)
+    tasks.reindex(
+        suffix=DEFAULT_SUFFIX,
+        attrname=f'{attr}:approx',
+        args={TASK_WAIT: True}
+    )
+    reindex_task = Task(inst, tasks.dn)
+    assert reindex_task.get_exit_code() == 0
+    task_log = (reindex_task.get_task_log() or '').lower()
+    assert ('skipping reindex' in task_log or 'no requested index types' in task_log or
+            'no applicable indexes' in task_log), \
+        f'expected skip message in task log: {task_log}'
+
+    keys2e = count_keys(inst, DEFAULT_BENAME, attr, prefix='=')
+    keys2p = count_keys(inst, DEFAULT_BENAME, attr, prefix='+')
+    keys2s = count_keys(inst, DEFAULT_BENAME, attr, prefix='*')
+    assert keys2e == keys1e
+    assert keys2p == keys1p
+    assert keys2s == keys1s
 
 
 def test_task_and_be(topo, add_backend_and_ldif_50K_users):

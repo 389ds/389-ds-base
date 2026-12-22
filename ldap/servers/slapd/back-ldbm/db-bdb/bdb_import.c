@@ -811,7 +811,7 @@ out:
         }
         import_log_notice(job, SLAPI_LOG_INFO, "bdb_ancestorid_default_create_index",
                           "Created ancestorid index (old idl).");
-        ai_aid->ai_indexmask &= ~INDEX_OFFLINE;
+        attrinfo_clear_reindex_pending(ai_aid);
     }
 
     return ret;
@@ -1032,7 +1032,7 @@ out:
 
     /* Enable the index */
     if (ret == 0) {
-        ai_aid->ai_indexmask &= ~INDEX_OFFLINE;
+        attrinfo_clear_reindex_pending(ai_aid);
     }
 
     return ret;
@@ -2131,7 +2131,7 @@ bdb_import_all_done(ImportJob *job, int ret)
         */
         IndexInfo *index = job->index_list;
         while (index != NULL) {
-            index->ai->ai_indexmask &= ~INDEX_OFFLINE;
+            attrinfo_clear_reindex_pending(index->ai);
             index = index->next;
         }
         /* start up the instance */

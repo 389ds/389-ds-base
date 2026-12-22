@@ -502,7 +502,11 @@ struct attrinfo
                               * has been created but not indexed \
                               * yet. */
 
+#define INDEX_TYPE_ACTIVE(mask, pending, flag) \
+    (((mask) & (flag)) && !((pending) & (flag)))
+
 #define IS_INDEXED(a) (a & INDEX_ANY)
+    int ai_index_pending; /* INDEX_* bits configured but awaiting reindex */
     char **ai_index_rules;               /* matching rule OIDs */
     void *ai_dblayer;                    /* private data used by the dblayer code */
     uint64_t ai_dblayer_count;           /* used by the dblayer code */

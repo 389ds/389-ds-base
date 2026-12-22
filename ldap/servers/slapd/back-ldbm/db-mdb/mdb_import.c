@@ -16,6 +16,8 @@
  * please make sure you use 4-space indentation on this file.
  */
 
+#include <stdbool.h>
+
 #include "mdb_import.h"
 #include "../vlv_srch.h"
 
@@ -780,7 +782,7 @@ dbmdb_import_all_done(ImportJob *job, int ret)
         */
         IndexInfo *index = job->index_list;
         while (index != NULL) {
-            index->ai->ai_indexmask &= ~INDEX_OFFLINE;
+            attrinfo_clear_reindex_pending(index->ai);
             index = index->next;
         }
         /* Re-enable fsync before going back online, but only if we set it */
@@ -1293,16 +1295,24 @@ process_db2index_attrs(Slapi_PBlock *pb, ImportCtx_t *ctx)
     char *attrname = NULL;
     char *pt = NULL;
     int i;
+    backend *be = NULL;
+
+    if (ctx && ctx->job && ctx->job->inst) {
+        be = ctx->job->inst->inst_be;
+    }
 
     slapi_pblock_get(pb, SLAPI_DB2INDEX_ATTRS, &attrs);
     /* Should perhaps add some tests to check that indexes are valid */
     for (i = 0; attrs && attrs[i]; i++) {
         switch (attrs[i][0]) {
         case 't': /* attribute type to index */
+        {
+            bool partial_index_types = false;
+
             attrname = slapi_ch_strdup(attrs[i] + 1);
-            /* Strip index type */
             pt = strchr(attrname, ':');
             if (pt != NULL) {
+                partial_index_types = true;
                 *pt = '\0';
             }
             if (ldbm_index_entrydn_should_ignore(attrname)) {
@@ -1319,8 +1329,39 @@ process_db2index_attrs(Slapi_PBlock *pb, ImportCtx_t *ctx)
                 slapi_ch_free_string(&attrname);
                 break;
             }
+            /* Partial reindex (attr:type,...) narrows the in-memory index mask,
+             * same as bdb_db2index (db2index_add_indexed_attr).
+             * attrs[i] is passed through and may be mutated by that call. */
+            if (be && partial_index_types) {
+                if (db2index_add_indexed_attr(be, attrs[i]) != 0) {
+                    if (ctx->job && ctx->job->task && ctx->job->inst) {
+                        slapi_task_log_notice(ctx->job->task,
+                                              "%s: Skipping reindex of %s: no requested "
+                                              "index types are configured for the attribute",
+                                              ctx->job->inst->inst_name, attrname);
+                    }
+                    slapi_log_err(SLAPI_LOG_WARNING, "process_db2index_attrs",
+                                  "%s: Skipping reindex of %s: no requested index types "
+                                  "are configured for the attribute\n",
+                                  ctx->job->inst->inst_name, attrname);
+                    slapi_ch_free_string(&attrname);
+                    break;
+                }
+            }
+            if (be) {
+                struct attrinfo *ai = NULL;
+
+                ainfo_get(be, attrname, &ai);
+                if (ai != NULL) {
+                    attrinfo_begin_reindex(ai, ai->ai_indexmask & INDEX_ANY);
+                    if (partial_index_types) {
+                        ai->ai_indexmask |= INDEX_OFFLINE;
+                    }
+                }
+            }
             slapi_ch_array_add(&ctx->indexAttrs, attrname);
             break;
+        }
         case 'T': /* VLV Search to index */
             slapi_ch_array_add(&ctx->indexVlvs, get_vlv_dbname(attrs[i] + 1));
             break;

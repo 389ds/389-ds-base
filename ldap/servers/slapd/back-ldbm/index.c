@@ -21,7 +21,7 @@ static const char *errmsg = "database index operation failed";
 #define NASTY_MSG(n) ((char*)(#n " - database index operation failed"))
 
 
-static int is_indexed(const char *indextype, int indexmask, char **index_rules);
+static int is_indexed(const char *indextype, int indexmask, int index_pending, char **index_rules);
 static int index_get_allids(int *allids, const char *indextype, struct attrinfo *ai, const struct berval *val, unsigned int flags);
 
 static Slapi_Value **
@@ -1063,7 +1063,7 @@ index_read_ext_allids(
         }
     }
 
-    if (!is_indexed(indextype, ai->ai_indexmask, ai->ai_index_rules)) {
+    if (!is_indexed(indextype, ai->ai_indexmask, ai->ai_index_pending, ai->ai_index_rules)) {
         idl = idl_allids(be);
         if (unindexed != NULL)
             *unindexed = 1;
@@ -1564,7 +1564,7 @@ index_range_read_ext(
     }
     slapi_log_err(SLAPI_LOG_ARGS, "index_range_read_ext", "indextype: \"%s\" indexmask: 0x%x\n",
                   indextype, ai->ai_indexmask);
-    if (!is_indexed(indextype, ai->ai_indexmask, ai->ai_index_rules)) {
+    if (!is_indexed(indextype, ai->ai_indexmask, ai->ai_index_pending, ai->ai_index_rules)) {
 
         /* Mark that the search has an unindexed component */
         slapi_pblock_set_flag_operation_notes(pb, SLAPI_OP_NOTE_UNINDEXED);
@@ -2179,7 +2179,7 @@ index_addordel_values_ext_sv(
     /*
      * presence index entry
      */
-    if ((ai->ai_indexmask & INDEX_PRESENCE) &&
+    if (INDEX_TYPE_ACTIVE(ai->ai_indexmask, ai->ai_index_pending, INDEX_PRESENCE) &&
         (flags & (BE_INDEX_ADD | BE_INDEX_PRESENCE))) {
         /* on delete, only remove the presence index if the
          * BE_INDEX_PRESENCE flag is set.
@@ -2195,7 +2195,7 @@ index_addordel_values_ext_sv(
     /*
      * equality index entry
      */
-    if ((ai->ai_indexmask & INDEX_EQUALITY) &&
+    if (INDEX_TYPE_ACTIVE(ai->ai_indexmask, ai->ai_index_pending, INDEX_EQUALITY) &&
         (flags & (BE_INDEX_ADD | BE_INDEX_EQUALITY))) {
         /* on delete, only remove the equality index if the
          * BE_INDEX_EQUALITY flag is set.
@@ -2216,7 +2216,7 @@ index_addordel_values_ext_sv(
     /*
      * approximate index entry
      */
-    if (ai->ai_indexmask & INDEX_APPROX) {
+    if (INDEX_TYPE_ACTIVE(ai->ai_indexmask, ai->ai_index_pending, INDEX_APPROX)) {
         slapi_attr_values2keys_sv(&ai->ai_sattr, vals, &ivals, LDAP_FILTER_APPROX);
 
         if (ivals != NULL) {
@@ -2233,7 +2233,7 @@ index_addordel_values_ext_sv(
     /*
      * substrings index entry
      */
-    if (ai->ai_indexmask & INDEX_SUB) {
+    if (INDEX_TYPE_ACTIVE(ai->ai_indexmask, ai->ai_index_pending, INDEX_SUB)) {
         Slapi_Value **esubvals = NULL;
         Slapi_Value **substresult = NULL;
         Slapi_Value **origvals = NULL;
@@ -2275,7 +2275,7 @@ index_addordel_values_ext_sv(
     /*
      * matching rule index entries
      */
-    if (ai->ai_indexmask & INDEX_RULES) {
+    if (INDEX_TYPE_ACTIVE(ai->ai_indexmask, ai->ai_index_pending, INDEX_RULES)) {
         Slapi_PBlock *pb = slapi_pblock_new();
         char **oid = ai->ai_index_rules;
         for (; *oid != NULL; ++oid) {
@@ -2331,35 +2331,35 @@ index_delete_values(
 }
 
 static int
-is_indexed(const char *indextype, int indexmask, char **index_rules)
+is_indexed(const char *indextype, int indexmask, int index_pending, char **index_rules)
 {
-    int indexed;
-    if (indextype == indextype_PRESENCE)
-        indexed = INDEX_PRESENCE & indexmask;
-    else if (indextype == indextype_EQUALITY)
-        indexed = INDEX_EQUALITY & indexmask;
-    else if (indextype == indextype_APPROX)
-        indexed = INDEX_APPROX & indexmask;
-    else if (indextype == indextype_SUB)
-        indexed = INDEX_SUB & indexmask;
-    else { /* matching rule */
-        indexed = 0;
-        if (INDEX_RULES & indexmask) {
-            char **rule;
-            for (rule = index_rules; *rule; ++rule) {
-                if (!strcmp(*rule, indextype)) {
-                    indexed = INDEX_RULES;
-                    break;
-                }
+    int type_flag = 0;
+
+    if (indextype == indextype_PRESENCE) {
+        type_flag = INDEX_PRESENCE;
+    } else if (indextype == indextype_EQUALITY) {
+        type_flag = INDEX_EQUALITY;
+    } else if (indextype == indextype_APPROX) {
+        type_flag = INDEX_APPROX;
+    } else if (indextype == indextype_SUB) {
+        type_flag = INDEX_SUB;
+    } else if (INDEX_RULES & indexmask) {
+        char **rule;
+        for (rule = index_rules; rule && *rule; ++rule) {
+            if (!strcmp(*rule, indextype)) {
+                type_flag = INDEX_RULES;
+                break;
             }
         }
     }
 
-    /* if index is currently being generated, pretend it doesn't exist */
-    if (indexmask & INDEX_OFFLINE)
-        indexed = 0;
-
-    return indexed;
+    if (indexmask & INDEX_OFFLINE) {
+        return 0;
+    }
+    if (!type_flag) {
+        return 0;
+    }
+    return INDEX_TYPE_ACTIVE(indexmask, index_pending, type_flag);
 }
 
 char *
@@ -2559,7 +2559,7 @@ index_get_allids(int *allids, const char *indextype, struct attrinfo *ai, const 
         int iter_score = 0;
 
         if (iter->ai_indextype != 0) { /* info defines a type which must match */
-            if (is_indexed(indextype, iter->ai_indextype, ai->ai_index_rules)) {
+            if (is_indexed(indextype, iter->ai_indextype, ai->ai_index_pending, ai->ai_index_rules)) {
                 iter_score |= AI_HAS_TYPE;
             } else {
                 continue; /* does not match, go to next one */
