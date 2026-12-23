@@ -5468,6 +5468,7 @@ int slapi_matchingrule_can_use_compare_fn(const char *mr_oid_or_name);
  * access control
  */
 int slapi_access_allowed(Slapi_PBlock *pb, Slapi_Entry *e, char *attr, struct berval *val, int access);
+int slapi_check_feature_access(Slapi_PBlock *pb, const char *oid, int access);
 int slapi_acl_check_mods(Slapi_PBlock *pb, Slapi_Entry *e, LDAPMod **mods, char **errbuf);
 int slapi_acl_verify_aci_syntax(Slapi_PBlock *pb, Slapi_Entry *e, char **errbuf);
 

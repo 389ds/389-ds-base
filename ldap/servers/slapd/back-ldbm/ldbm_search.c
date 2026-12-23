@@ -717,15 +717,12 @@ ldbm_back_search(Slapi_PBlock *pb)
         /* Are we being asked to sort the results ? */
         sort = slapi_control_present(controls, LDAP_CONTROL_SORTREQUEST, &sort_spec, &is_sorting_critical_orig);
         if (sort) {
-            rc = parse_sort_spec(sort_spec, &sort_control);
-            if (rc) {
-                /* Badly formed SORT control */
+            /* Check if the client may use the Sort Control. */
+            rc = slapi_check_feature_access(pb, LDAP_CONTROL_SORTREQUEST, SLAPI_ACL_READ);
+            if (rc != LDAP_SUCCESS) {
                 if (is_sorting_critical_orig) {
-                    /* RFC 4511 4.1.11 the server must not process the operation
-                     * and return LDAP_UNAVAILABLE_CRITICAL_EXTENSION
-                     */
                     return ldbm_back_search_cleanup(pb, li, sort_control,
-                                                    LDAP_UNAVAILABLE_CRITICAL_EXTENSION, "Sort Control",
+                                                    rc, "Sort Control",
                                                     SLAPI_FAIL_GENERAL, NULL, NULL, candidates);
                 } else {
                     PRUint64 conn_id;
@@ -737,12 +734,37 @@ ldbm_back_search(Slapi_PBlock *pb)
                     slapi_pblock_get(pb, SLAPI_OPERATION_ID, &op_id);
 
                     slapi_log_err(SLAPI_LOG_WARNING,
-                                  "ldbm_back_search", "Sort control ignored for conn=%" PRIu64 " op=%d\n",
+                                  "ldbm_back_search", "Sort control ignored, access denied for conn=%" PRIu64 " op=%d\n",
                                   conn_id, op_id);
                 }
             } else {
-                /* set this operation includes the server side sorting */
-                operation->o_flags |= OP_FLAG_SERVER_SIDE_SORTING;
+                rc = parse_sort_spec(sort_spec, &sort_control);
+                if (rc) {
+                    /* Badly formed SORT control */
+                    if (is_sorting_critical_orig) {
+                        /* RFC 4511 4.1.11 the server must not process the operation
+                         * and return LDAP_UNAVAILABLE_CRITICAL_EXTENSION
+                         */
+                        return ldbm_back_search_cleanup(pb, li, sort_control,
+                                                        LDAP_UNAVAILABLE_CRITICAL_EXTENSION, "Sort Control",
+                                                        SLAPI_FAIL_GENERAL, NULL, NULL, candidates);
+                    } else {
+                        PRUint64 conn_id;
+                        int op_id;
+
+                        /* Just ignore the control */
+                        sort = 0;
+                        slapi_pblock_get(pb, SLAPI_CONN_ID, &conn_id);
+                        slapi_pblock_get(pb, SLAPI_OPERATION_ID, &op_id);
+
+                        slapi_log_err(SLAPI_LOG_WARNING,
+                                      "ldbm_back_search", "Sort control ignored for conn=%" PRIu64 " op=%d\n",
+                                      conn_id, op_id);
+                    }
+                } else {
+                    /* set this operation includes the server side sorting */
+                    operation->o_flags |= OP_FLAG_SERVER_SIDE_SORTING;
+                }
             }
         }
         is_sorting_critical = is_sorting_critical_orig;
@@ -775,27 +797,14 @@ ldbm_back_search(Slapi_PBlock *pb)
                     }
 
                 } else {
-                    {
-                        /* Access Control Check to see if the client is allowed to use the VLV Control. */
-                        Slapi_Entry *feature;
-                        char dn[128];
-                        char *dummyAttr = "dummy#attr";
-                        char *dummyAttrs[2] = {NULL, NULL};
-
-                        dummyAttrs[0] = dummyAttr;
-
-                        /* This dn is normalized. */
-                        PR_snprintf(dn, sizeof(dn), "dn: oid=%s,cn=features,cn=config", LDAP_CONTROL_VLVREQUEST);
-                        feature = slapi_str2entry(dn, 0);
-                        rc = plugin_call_acl_plugin(pb, feature, dummyAttrs, NULL, SLAPI_ACL_READ, ACLPLUGIN_ACCESS_DEFAULT, NULL);
-                        slapi_entry_free(feature);
-                        if (rc != LDAP_SUCCESS) {
-                            /* Client isn't allowed to do this. */
-                            vlv_print_access_log(pb, &vlv_request_control, NULL, sort_control);
-                            return ldbm_back_search_cleanup(pb, li, sort_control,
-                                                            rc, "VLV Control", SLAPI_FAIL_GENERAL,
-                                                            &vlv_request_control, NULL, candidates);
-                        }
+                    /* Check if the client may use the VLV Control. */
+                    rc = slapi_check_feature_access(pb, LDAP_CONTROL_VLVREQUEST, SLAPI_ACL_READ);
+                    if (rc != LDAP_SUCCESS) {
+                        /* Client isn't allowed to do this. */
+                        vlv_print_access_log(pb, &vlv_request_control, NULL, sort_control);
+                        return ldbm_back_search_cleanup(pb, li, sort_control,
+                                                        rc, "VLV Control", SLAPI_FAIL_GENERAL,
+                                                        &vlv_request_control, NULL, candidates);
                     }
                     /*
                      * Sorting must always be critical for VLV; Force it be so.
