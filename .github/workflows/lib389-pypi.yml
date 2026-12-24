@@ -1,0 +1,117 @@
+name: Publish lib389 to PyPI
+
+on:
+  # Releases created by GITHUB_TOKEN do not trigger a release event workflow.
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag: {description: Published release tag, type: string, required: true}
+      publish: {description: Stage on TestPyPI and request PyPI approval, type: boolean, default: false}
+
+permissions: {}
+
+jobs:
+  release:
+    if: >-
+      github.repository == '389ds/389-ds-base' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    permissions: {actions: read, contents: read}
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Identify the published release
+        id: release
+        env:
+          TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          if [ "$EVENT" = workflow_dispatch ]; then
+            # Manual Release runs share a main commit. The artifact name identifies the tag.
+            TAG=$(curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" "$api/actions/runs/$RUN_ID/artifacts" |
+              jq -er '.artifacts[0].name | rtrimstr(".tar.bz2")')
+          fi
+          version=${TAG#389-ds-base-}
+          [[ "$TAG" =~ ^389-ds-base-[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
+          printf '%s\n' 3.3.1 "$version" | sort -VC || exit 0
+          curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" "$api/releases/tags/$TAG" |
+            jq -e '.prerelease == false and any(.assets[]; .name == env.TAG + ".tar.bz2" and .state == "uploaded")'
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: release
+    if: needs.release.outputs.version
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/389-ds-base-${{ env.VERSION }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Build and check lib389
+        working-directory: src/lib389
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libldap-dev libsasl2-dev libssl-dev
+          python -m pip install build twine
+          cp ../../dirsrvtests/lib/test389/topologies.py lib389/tests/
+          python -m build
+          twine check --strict "dist/lib389-$VERSION-py3-none-any.whl" "dist/lib389-$VERSION.tar.gz"
+
+      - name: Test the wheel
+        working-directory: src/lib389/dist
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          python -m pip install ./*.whl
+          python -m pip check
+          for cli in dsconf dsctl dsidm dscreate openldap_to_ds; do
+            test "$(head -n 1 "$VIRTUAL_ENV/bin/$cli")" = "#!$VIRTUAL_ENV/bin/python"
+            "$VIRTUAL_ENV/bin/$cli" --help >/dev/null
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: vars.LIB389_PYPI_PUBLISH == 'true' && (github.event_name == 'workflow_run' || inputs.publish)
+        id: upload
+        with:
+          name: lib389-${{ env.VERSION }}-${{ github.run_attempt }}
+          path: src/lib389/dist/
+
+  stage:
+    needs: build
+    if: needs.build.outputs.artifact
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions: {id-token: write}
+    steps:
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish:
+    needs: [build, stage]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions: {id-token: write}
+    steps:
+      - *download
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
