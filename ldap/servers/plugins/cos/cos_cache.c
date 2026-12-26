@@ -112,6 +112,11 @@ void *cos_get_plugin_identity(void);
 /* both variables are protected by change_lock */
 static int cos_cache_notify_flag = 0;
 static PRBool cos_cache_at_work = PR_FALSE;
+/* Number of threads parked in cos_cache_creation_lock() waiting for an in-progress
+ * rebuild. cos_cache_stop() drains these to zero before destroying change_lock and
+ * something_changed, so a waiter is never woken into freed primitives. Protected by
+ * change_lock. */
+static int cos_cache_creation_waiters = 0;
 
 /* service definition cache structs */
 
@@ -416,10 +421,19 @@ cos_cache_wait_on_change(void *arg __attribute__((unused)))
          * (notify when noone is waiting == no-op).
          * before we go running off doing lots of stuff lets check if we should stop
         */
+        /*
+         * Clear the notify flag BEFORE rebuilding, while we still hold
+         * change_lock. cos_cache_creation_lock() drops change_lock while it
+         * rebuilds, so a cos_cache_change_notify arriving during the rebuild
+         * sets the flag again and we run another rebuild pass to pick up that
+         * change. Clearing the flag AFTER the rebuild would discard such a
+         * notify and leave a just-added COS definition out of the cache until
+         * the next unrelated change.
+         */
+        cos_cache_notify_flag = 0;
         if (keeprunning) {
             cos_cache_creation_lock();
         }
-        cos_cache_notify_flag = 0; /* Dealt with it */
     }                              /* while */
 
     /* shut down the cache */
@@ -571,27 +585,52 @@ static int
 cos_cache_creation_lock(void)
 {
     int ret = -1;
-    int max_tries = 10;
+    /* Bound the wait for an in-progress rebuild, as the old 10 x 1s retry did,
+     * but measure elapsed time so unrelated/spurious condvar wakeups cannot cut
+     * it short. */
+    time_t deadline = slapi_current_rel_time_t() + 10;
 
-    for (; max_tries != 0; max_tries--) {
-        /* if the cos_cache is already under work (cos_cache_create_unlock)
-         * wait 1 second
-         */
-        if (cos_cache_at_work) {
-            slapi_log_err(SLAPI_LOG_FATAL, COS_PLUGIN_SUBSYSTEM, "--> cos_cache_creation_lock already rebuilding cos_cache... retry\n");
-            DS_Sleep(PR_MillisecondsToInterval(1000));
-            continue;
+    /* If another thread is already rebuilding the cache (cos_cache_create_unlock),
+     * wait for it to finish rather than sleeping a fixed second. We are called
+     * with change_lock held, and something_changed is associated with change_lock,
+     * so the wait atomically releases change_lock and re-acquires it on wake. The
+     * builder signals something_changed when it clears cos_cache_at_work, so we
+     * normally wake as soon as it is done; the 1s timeout is only a safety net
+     * against a missed wakeup. cos_cache_creation_waiters lets cos_cache_stop drain
+     * us before it destroys change_lock / something_changed. */
+    if (cos_cache_at_work && keeprunning) {
+        /* Count ourselves as parked so cos_cache_stop can drain waiters before it
+         * destroys change_lock / something_changed. Increment once (not per wake)
+         * so unrelated wakeups do not churn broadcasts. */
+        cos_cache_creation_waiters++;
+        while (cos_cache_at_work && keeprunning) {
+            struct timeval tv = {1, 0};
+            slapi_wait_condvar_pt(something_changed, change_lock, &tv);
+            if (cos_cache_at_work && slapi_current_rel_time_t() >= deadline) {
+                /* The other rebuild has held the slot too long. Do NOT drop this
+                 * request: leave the notify flag set so the cache thread retries. */
+                slapi_log_err(SLAPI_LOG_FATAL, COS_PLUGIN_SUBSYSTEM,
+                              "cos_cache_creation_lock - rebuild still in progress after 10s, deferring\n");
+                cos_cache_notify_flag = 1;
+                break;
+            }
         }
-        cos_cache_at_work = PR_TRUE;
-        slapi_unlock_mutex(change_lock);
-        ret = cos_cache_create_unlock();
-        slapi_lock_mutex(change_lock);
-        cos_cache_at_work = PR_FALSE;
-        break;
+        cos_cache_creation_waiters--;
+        /* One wake when we stop parking, so a draining cos_cache_stop can progress. */
+        slapi_notify_condvar(something_changed, 1);
     }
-    if (!max_tries) {
-        slapi_log_err(SLAPI_LOG_FATAL, COS_PLUGIN_SUBSYSTEM, "--> cos_cache_creation_lock  rebuilt was to long, skip this rebuild\n");
+    if (!keeprunning || cos_cache_at_work) {
+        /* Shutting down, or we bailed on the deadline with the slot still busy:
+         * do not start a rebuild or touch the cache. */
+        return ret;
     }
+    cos_cache_at_work = PR_TRUE;
+    slapi_unlock_mutex(change_lock);
+    ret = cos_cache_create_unlock();
+    slapi_lock_mutex(change_lock);
+    cos_cache_at_work = PR_FALSE;
+    /* Wake any thread waiting in the loop above (and cos_cache_stop's drain). */
+    slapi_notify_condvar(something_changed, 1);
 
     return ret;
 }
@@ -3291,6 +3330,19 @@ cos_cache_stop(void)
     slapi_lock_mutex(change_lock);
     keeprunning = 0;
     slapi_notify_condvar(something_changed, 1);
+    /* Drain any threads parked in cos_cache_creation_lock() (e.g. a first-time
+     * cos_cache_getref caller) so none is still using change_lock /
+     * something_changed when we destroy them below. keeprunning == 0 stops new
+     * waiters from parking; each leaving waiter signals something_changed. The
+     * wait releases change_lock, letting those waiters and the cache thread run.
+     * NOTE: this drains threads PARKED in the wait; a non-cache-thread caller
+     * that is itself running the rebuild (cos_cache_create_unlock, change_lock
+     * released) is not counted here. That pre-existing teardown window is out of
+     * scope of this change and tracked separately. */
+    while (cos_cache_creation_waiters > 0) {
+        struct timeval tv = {1, 0};
+        slapi_wait_condvar_pt(something_changed, change_lock, &tv);
+    }
     slapi_unlock_mutex(change_lock);
 
     /* wait on shutdown */
