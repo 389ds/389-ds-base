@@ -3647,7 +3647,9 @@ agmt_remove_maxcsn(Repl_Agmt *ra)
         slapi_log_err(SLAPI_LOG_ERR, repl_plugin_name, "agmt_remove_maxcsn: Failed to get repl object.\n");
         goto done;
     }
+    PR_Lock(ra->lock);
     slapi_ch_free_string(&ra->maxcsn);
+    PR_Unlock(ra->lock);
     attrs[0] = (char *)type_agmtMaxCSN;
     attrs[1] = NULL;
 
