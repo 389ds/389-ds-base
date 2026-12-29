@@ -79,7 +79,9 @@ manpages = [
   "man/openldap_to_ds.8",
 ]
 "libexec/dirsrv" = ["cli/dscontainer"]
-"bin" = [
+
+[tool.setuptools]
+script-files = [
   "cli/dsconf",
   "cli/dsctl",
   "cli/dsidm",

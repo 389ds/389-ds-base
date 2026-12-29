@@ -15,10 +15,11 @@ build/test skill and never builds on an unprepared host.
 
 ## What CI actually runs
 
-The build jobs run in a prebuilt `quay.io/389ds/ci-images` container (`:test` or `:fedora`); the pytest/lmdbpytest *test* jobs run on the bare runner and drive docker themselves. No image definition is tracked in this tree.
+The server build jobs run in a prebuilt `quay.io/389ds/ci-images` container (`:test` or `:fedora`); the pytest/lmdbpytest *test* jobs run on the bare runner and drive docker themselves. No image definition is tracked in this tree.
 
 | Workflow | Trigger | Key command |
 |---|---|---|
+| `lib389-pypi.yml` | successful `Release`, manual on `main` | Test the wheel, then publish the same wheel and sdist to TestPyPI and PyPI |
 | `pytest.yml` | PR, nightly on `main`, manual | `SKIP_AUDIT_CI=1 make -f rpm.mk dist-bz2 rpms` in the `:test` image, then one `py.test` job per suite on the BDB backend |
 | `lmdbpytest.yml` | same | identical build; its test job exports `NSSLAPD_DB_LIB=mdb` to switch the backend and drops the read-only-BDB guard |
 | `nightly-dispatch.yml` | nightly on `main` (00:30 UTC), manual | `gh workflow run` of `pytest.yml` and `lmdbpytest.yml` on each `389-ds-base-X.Y[.Z]` branch with a commit in the last 30 days, once per head whatever the result; release branches have no push or schedule trigger of their own |
@@ -44,6 +45,14 @@ Facts that change how you use these:
 - Manual dispatch inputs: `pytest_tests` takes space-separated suite directories or test modules relative to `dirsrvtests/tests/suites/`; empty runs everything, and a value that matches nothing fails the Build job instead of running zero tests (`.github/scripts/generate_matrix.py`). `debug_enabled` opens a tmate session in every test job only when it is the literal string `true`: any other non-empty value, including the default rendered as `false`, is truthy in an Actions expression, which is why the step compares the string (`.github/workflows/pytest.yml` (Setup tmate session step)).
 - `main`'s nightly always runs, even at an unchanged head: `quay.io/389ds/ci-images:test` is rebuilt from Fedora every night by a cron in the 389ds/ci-images repo, so a red nightly at a sha that passed the day before means the environment moved, not the tree. GitHub disables that cron after 60 days without a commit in ci-images (it was off from 2026-04-18 to 2026-08-31), so check the tag's build date before trusting a green nightly as drift coverage. Release branches get one full run per new head from `nightly-dispatch.yml` and are never re-run on the same head, so a failed dispatched run needs a human (`.github/workflows/nightly-dispatch.yml`).
 - Each PR is its own concurrency group with `cancel-in-progress`, so a new push cancels that PR's running jobs. Scheduled and dispatched runs share one group per ref: a run still queued when the next one arrives is cancelled, a running one is not (`.github/workflows/pytest.yml` (`concurrency`)).
+
+## Publishing lib389
+
+For stable releases from 3.3.1, register `389ds/389-ds-base` and `lib389-pypi.yml`
+as a Trusted Publisher on each index. Restrict both GitHub environments to
+`main`. Allow automatic staging on `testpypi` and require a reviewer on `pypi`.
+Set `LIB389_PYPI_PUBLISH=true` to enable uploads. Manual runs default to a
+dry run. Use a published tag that includes the CLI `script-files` fix.
 
 ## Configure flags
 
