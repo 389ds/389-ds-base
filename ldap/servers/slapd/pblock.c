@@ -1177,16 +1177,6 @@ slapi_pblock_get_plugin_db_result_fn(Slapi_PBlock *pblock, void *value)
 }
 
 static int32_t
-slapi_pblock_get_plugin_db_rmdb_fn(Slapi_PBlock *pblock, void *value)
-{
-    if (pblock->pb_plugin->plg_type != SLAPI_PLUGIN_DATABASE) {
-        return (-1);
-    }
-    (*(IFP *)value) = pblock->pb_plugin->plg_rmdb;
-    return 0;
-}
-
-static int32_t
 slapi_pblock_get_plugin_db_ldif2db_fn(Slapi_PBlock *pblock, void *value)
 {
     if (pblock->pb_plugin->plg_type != SLAPI_PLUGIN_DATABASE) {
@@ -4327,16 +4317,6 @@ slapi_pblock_set_plugin_db_result_fn(Slapi_PBlock *pblock, void *value)
 }
 
 static int32_t
-slapi_pblock_set_plugin_db_rmdb_fn(Slapi_PBlock *pblock, void *value)
-{
-    if (pblock->pb_plugin->plg_type != SLAPI_PLUGIN_DATABASE) {
-        return (-1);
-    }
-    pblock->pb_plugin->plg_rmdb = (IFP)value;
-    return 0;
-}
-
-static int32_t
 slapi_pblock_set_plugin_db_ldif2db_fn(Slapi_PBlock *pblock, void *value)
 {
     if (pblock->pb_plugin->plg_type != SLAPI_PLUGIN_DATABASE) {
@@ -7163,7 +7143,7 @@ static int32_t (*get_cbtable[])(Slapi_PBlock *, void *) = {
     NULL, /* slot 277 available */
     NULL, /* slot 278 available */
     NULL, /* slot 279 available */
-    slapi_pblock_get_plugin_db_rmdb_fn,
+    NULL, /* slot 280 available */
     slapi_pblock_get_config_directory,
     slapi_pblock_get_dse_dont_write_when_adding,
     slapi_pblock_get_dse_merge_when_adding,
@@ -9138,7 +9118,7 @@ static int32_t (*set_cbtable[])(Slapi_PBlock *, void *) = {
     NULL, /* slot 277 available */
     NULL, /* slot 278 available */
     NULL, /* slot 279 available */
-    slapi_pblock_set_plugin_db_rmdb_fn,
+    NULL, /* slot 280 available */
     slapi_pblock_set_config_directory,
     slapi_pblock_set_dse_dont_write_when_adding,
     slapi_pblock_set_dse_merge_when_adding,

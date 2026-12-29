@@ -395,11 +395,6 @@ void perfctrs_terminate(perfctrs_private **priv, dbi_env_t *db_env);
 void perfctrs_as_entry(struct ldbminfo *li, Slapi_Entry *e, perfctrs_private *priv, dbi_env_t *db_env);
 
 /*
- * rmdb.c
- */
-int ldbm_back_rmdb(Slapi_PBlock *pb);
-
-/*
  * sort.c
  */
 
