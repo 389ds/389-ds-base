@@ -104,7 +104,7 @@ static int trans_batch_txn_min_sleep = 50; /* ms */
 static int trans_batch_txn_max_sleep = 50;
 static PRBool log_flush_thread = PR_FALSE;
 static int txn_in_progress_count = 0;
-static int *txn_log_flush_pending = NULL;
+static uint64_t txn_log_flush_count = 0; /* finished flushes, protected by sync_txn_log_flush */
 static PRBool compaction_scheduled = PR_FALSE;
 
 static pthread_mutex_t sync_txn_log_flush;
@@ -2936,7 +2936,7 @@ bdb_txn_commit(struct ldbminfo *li, back_txn *txn, PRBool use_lock)
     DB_TXN *db_txn = NULL;
     back_txn *cur_txn = NULL;
     int txn_id = 0;
-    int txn_batch_slot = 0;
+    uint64_t flush_count = 0;
 
     PR_ASSERT(NULL != li);
 
@@ -2977,8 +2977,8 @@ bdb_txn_commit(struct ldbminfo *li, back_txn *txn, PRBool use_lock)
             if (trans_batch_limit > 0 && log_flush_thread) {
                 /* let log_flush thread do the flushing */
                 pthread_mutex_lock(&sync_txn_log_flush);
-                txn_batch_slot = trans_batch_count++;
-                txn_log_flush_pending[txn_batch_slot] = txn_id;
+                trans_batch_count++;
+                flush_count = txn_log_flush_count;
                 slapi_log_err(SLAPI_LOG_BACKLDBM, "dblayer_txn_commit_ext",
                               "(before notify): batchcount: %d, txn_in_progress: %d, curr_txn: %x\n",
                               trans_batch_count,
@@ -2999,7 +2999,7 @@ bdb_txn_commit(struct ldbminfo *li, back_txn *txn, PRBool use_lock)
                  * and returning success to the client, nit to vialate durability
                  * PR_WaitCondvar releases and reaquires the lock
                  */
-                while (txn_log_flush_pending[txn_batch_slot] == txn_id) {
+                while (txn_log_flush_count == flush_count) {
                     pthread_cond_wait(&sync_txn_log_flush_done, &sync_txn_log_flush);
                 }
                 txn_in_progress_count--;
@@ -3758,7 +3758,6 @@ static int
 bdb_start_log_flush_thread(struct ldbminfo *li)
 {
     int return_value = 0;
-    int max_threads = config_get_threadnumber();
 
     if ((BDB_CONFIG(li)->bdb_durable_transactions) &&
         (BDB_CONFIG(li)->bdb_enable_transactions) && (trans_batch_limit > 0))
@@ -3773,7 +3772,6 @@ bdb_start_log_flush_thread(struct ldbminfo *li)
         pthread_cond_init(&sync_txn_log_flush_done, NULL);
         pthread_condattr_destroy(&condAttr); /* no longer needed */
 
-        txn_log_flush_pending = (int *)slapi_ch_malloc(max_threads * sizeof(int));
         log_flush_thread = PR_TRUE;
         if (NULL == PR_CreateThread(PR_USER_THREAD,
                                     (VFP)(void *)bdb_log_flush_threadmain, li,
@@ -3802,7 +3800,6 @@ bdb_log_flush_threadmain(void *param)
     slapi_set_thread_name("bdb-logflush");
     PRIntervalTime interval_flush, interval_def;
     PRIntervalTime last_flush = 0;
-    int i;
     int do_flush = 0;
 
     PR_ASSERT(NULL != param);
@@ -3841,9 +3838,7 @@ bdb_log_flush_threadmain(void *param)
                                                                               "txn_in_progress: %d\n",
                                   trans_batch_count, txn_in_progress_count);
                     LOG_FLUSH(((bdb_db_env *)priv->dblayer_env)->bdb_DB_ENV, 0);
-                    for (i = 0; i < trans_batch_count; i++) {
-                        txn_log_flush_pending[i] = 0;
-                    }
+                    txn_log_flush_count++;
                     trans_batch_count = 0;
                     last_flush = PR_IntervalNow();
                     do_flush = 0;
