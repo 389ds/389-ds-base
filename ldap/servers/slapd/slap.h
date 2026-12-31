@@ -1741,7 +1741,8 @@ typedef struct conn
     struct berval **c_domain;        /* DNS names of client            */
     Operation *c_ops;                /* list of pending operations      */
     int c_gettingber;                /* in the middle of ber_get_next  */
-    BerElement *c_currentber;        /* ber we're getting              */
+    BerElement *c_currentber;        /* incomplete PDU parked until more data arrives; owned by the connection, not by a worker */
+    time_t c_currentber_since;       /* when c_currentber was parked; 0 if no PDU is parked */
     time_t c_starttime;              /* when the connection was opened */
     uint64_t c_connid;               /* id of this connection for stats*/
     PRUint64 c_maxthreadscount;      /* # of times a conn hit max threads */
