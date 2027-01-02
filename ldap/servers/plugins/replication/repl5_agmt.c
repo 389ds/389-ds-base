@@ -1611,7 +1611,14 @@ agmt_set_host_from_entry(Repl_Agmt *ra, const Slapi_Entry *e)
         Slapi_Value *sval = NULL;
         slapi_attr_first_value(sattr, &sval);
         if (NULL != sval) {
-            ra->hostname = (char *)slapi_value_get_string(sval);
+            /* The value belongs to the entry, which is freed after the modify,
+             * and its string is not guaranteed to be NUL terminated: copy by
+             * length. */
+            const struct berval *hostbv = slapi_value_get_berval(sval);
+            slapi_ch_free_string(&ra->hostname);
+            ra->hostname = slapi_ch_malloc(hostbv->bv_len + 1);
+            memcpy(ra->hostname, hostbv->bv_val, hostbv->bv_len);
+            ra->hostname[hostbv->bv_len] = '\0';
             return_value = 0;
         }
     }
@@ -3687,6 +3694,8 @@ agmt_remove_maxcsn(Repl_Agmt *ra)
         if (maxcsns) {
             r = prot_get_replica(ra->protocol);
             if (r) {
+                char *hostname = agmt_get_hostname(ra);
+
                 /*
                  * Loop over all the agmt maxcsns and find ours...
                  */
@@ -3697,11 +3706,11 @@ agmt_remove_maxcsn(Repl_Agmt *ra)
 
                     PR_snprintf(buf, BUFSIZ, "%s;%s;%s;%" PRId64 ";", slapi_sdn_get_dn(ra->replarea),
                                 slapi_rdn_get_value_by_ref(slapi_rdn_get_rdn(ra->rdn)),
-                                ra->hostname, ra->port);
+                                hostname, ra->port);
                     PR_snprintf(unavail_buf, BUFSIZ, "%s;%s;%s;%" PRId64 ";unavailable",
                                 slapi_sdn_get_dn(ra->replarea),
                                 slapi_rdn_get_value_by_ref(slapi_rdn_get_rdn(ra->rdn)),
-                                ra->hostname, ra->port);
+                                hostname, ra->port);
                     if (strstr(maxcsns[i], buf) || strstr(maxcsns[i], unavail_buf)) {
                         /*
                          * We found the matching agmt maxcsn, now remove agmt maxcsn
@@ -3738,6 +3747,7 @@ agmt_remove_maxcsn(Repl_Agmt *ra)
                         break;
                     }
                 }
+                slapi_ch_free_string(&hostname);
             }
         }
         slapi_ch_array_free(maxcsns);

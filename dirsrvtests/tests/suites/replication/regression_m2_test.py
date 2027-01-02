@@ -580,6 +580,58 @@ def test_invalid_agmt(topo_m2):
     repl.test_replication(m2, m1)
 
 
+def test_agmt_host_update(topo_m2, request):
+    """Check that a replication agreement uses the host set by a modify operation
+
+    Based on the agreement handling of test_invalid_agmt() above.
+
+    :id: e012e19a-006e-487d-87da-cbf70f351697
+    :setup: Two suppliers replication setup
+    :steps:
+        1. Pause the agreement, change its host and resume it
+        2. Check that a change is replicated
+        3. Check the host in the agreement maxcsn
+        4. Repeat the steps above, alternating between two valid hosts
+    :expectedresults:
+        1. Success
+        2. The change is replicated using the new host
+        3. The agreement maxcsn contains the new host
+        4. Success
+    """
+    m1 = topo_m2.ms["supplier1"]
+    m2 = topo_m2.ms["supplier2"]
+    repl = ReplicationManager(DEFAULT_SUFFIX)
+    replica = Replicas(m1).get(DEFAULT_SUFFIX)
+    agmt = replica.get_agreements().list()[0]
+    original_host = agmt.get_attr_val_utf8('nsDS5ReplicaHost')
+
+    def fin():
+        agmt.pause()
+        try:
+            agmt.replace('nsDS5ReplicaHost', original_host)
+        finally:
+            agmt.resume()
+    request.addfinalizer(fin)
+
+    # With no listen host set, the instance listens on all interfaces,
+    # so the alternate name below reaches it too
+    if m2.config.get_attr_val_utf8('nsslapd-listenhost'):
+        pytest.skip('The consumer side listens on a specific interface')
+    alternate_host = 'localhost' if original_host == '127.0.0.1' else '127.0.0.1'
+    for host in (alternate_host, original_host) * 5:
+        log.info('Change the agreement host to %s', host)
+        agmt.pause()
+        agmt.replace('nsDS5ReplicaHost', host)
+        agmt.resume()
+        repl.wait_for_replication(m1, m2)
+
+        # Requesting nsds50ruv adds the in-memory agreement maxcsn to the entry:
+        # suffix;agreement name;host;port;consumer rid;maxcsn
+        attrs = replica.get_attrs_vals_utf8(['nsds50ruv', 'nsds5AgmtMaxCSN'])
+        maxcsns = attrs['nsds5AgmtMaxCSN']
+        assert [maxcsn.split(';')[2] for maxcsn in maxcsns] == [host]
+
+
 def test_fetch_bindDnGroup(topo_m2):
     """Check the bindDNGroup is fetched on first replication session
 
