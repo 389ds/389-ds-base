@@ -10,6 +10,7 @@
 import logging
 import pytest
 import os
+import time
 import ldap
 from lib389 import DirSrv, pid_from_file
 from lib389.dseldif import DSEldif
@@ -417,6 +418,16 @@ def test_allow_add_delete_config_attributes(topo):
     assert not topo.standalone.config.present('invalid-attribute', 'invalid-value')
 
 
+def wait_for_virtual_attr(entry, attr, value, timeout=10):
+    """Wait until a virtual attribute is visible: CoS rebuilds its cache in the background"""
+    deadline = time.monotonic() + timeout
+    while not entry.present(attr, value):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def test_ignore_virtual_attrs(topo):
     """Test nsslapd-ignore-virtual-attrs configuration attribute
 
@@ -481,7 +492,7 @@ def test_ignore_virtual_attrs(topo):
     test_user = test_users.create(properties=TEST_USER_PROPERTIES)
 
     log.info("Test if virtual attribute i.e. postal code shown in test entry while nsslapd-ignore-virtual-attrs: off")
-    assert test_user.present('postalcode', '117')
+    assert wait_for_virtual_attr(test_user, 'postalcode', '117')
 
     log.info("Set nsslapd-ignore-virtual-attrs=on")
     topo.standalone.config.set('nsslapd-ignore-virtual-attrs', 'on')
